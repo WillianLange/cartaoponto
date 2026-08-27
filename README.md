@@ -35,8 +35,8 @@ Isso significa que, quando o T.I. publicar a pasta `frontend/` em `HTTPS`, o col
 - inserção manual de apontamentos pelo administrador
 - reversão de apontamentos
 - cálculo de horas previstas, trabalhadas, extras e déficit
-- feriados nacionais brasileiros, incluindo móveis
-- relatório por período com exportação em CSV
+- feriados nacionais brasileiros e municipais de Brusque, incluindo datas móveis e o aniversário da cidade em 4 de agosto
+- relatório geral ou filtrado por empresa e período, com exportação em CSV e impressão
 - backup e restauração em JSON
 
 ## Como os dados são salvos

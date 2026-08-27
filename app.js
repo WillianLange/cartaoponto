@@ -139,6 +139,7 @@ const dom = {
   profileForm: document.getElementById("profileForm"),
   reportForm: document.getElementById("reportForm"),
   reportEmployee: document.getElementById("reportEmployee"),
+  reportCompany: document.getElementById("reportCompany"),
   reportSummary: document.getElementById("reportSummary"),
   reportTable: document.getElementById("reportTable"),
   toast: document.getElementById("toast"),
@@ -182,6 +183,7 @@ function bindEvents() {
   dom.punchButtons.forEach((button) => button.addEventListener("click", () => onSelfPunch(button.dataset.type)));
   dom.profileForm.addEventListener("submit", onUpdateCredentials);
   dom.reportForm.addEventListener("submit", onGenerateReport);
+  dom.reportEmployee.addEventListener("change", () => populateReportCompanySelector(dom.reportEmployee.value));
   dom.navButtons.forEach((button) => button.addEventListener("click", () => showSection(button.dataset.section)));
   if (dom.backupExportButton) dom.backupExportButton.addEventListener("click", exportBackup);
   dom.backupImportInput.addEventListener("change", importBackup);
@@ -468,7 +470,27 @@ function populateEmployeeSelectors() {
     dom.adjustmentEmployee.value = state.adjustmentFilters?.employeeId || dom.adjustmentEmployee.value || firstEmployeeId;
     dom.reportEmployee.value = state.reportFilters?.employeeId || dom.reportEmployee.value || firstEmployeeId;
   }
+  populateReportCompanySelector(dom.reportEmployee.value, state.reportFilters?.company || "");
   updateManualCompanySelector();
+}
+
+function populateReportCompanySelector(employeeId, selectedCompany = "") {
+  const employee = findUserById(employeeId);
+  const companies = getReportCompanies(employeeId);
+
+  dom.reportCompany.innerHTML = '<option value="">Geral \u2014 todas as empresas</option>'
+    + companies.map((company) => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join("");
+  dom.reportCompany.value = companies.includes(selectedCompany) ? selectedCompany : "";
+  dom.reportCompany.disabled = !employee;
+}
+
+function getReportCompanies(employeeId) {
+  const employee = findUserById(employeeId);
+  const historicalCompanies = state.db.punches
+    .filter((punch) => punch.employeeId === employeeId && punch.company)
+    .map((punch) => punch.company);
+  return Array.from(new Set([...(employee?.companies || []), ...historicalCompanies]))
+    .sort((a, b) => a.localeCompare(b, "pt-BR"));
 }
 
 function updateManualCompanySelector() {
@@ -595,9 +617,14 @@ function renderReportFromState() {
   }
 
   dom.reportEmployee.value = state.reportFilters.employeeId;
+  populateReportCompanySelector(state.reportFilters.employeeId, state.reportFilters.company);
   dom.reportForm.elements.startDate.value = state.reportFilters.startDate;
   dom.reportForm.elements.endDate.value = state.reportFilters.endDate;
-  state.report = buildReport(employee, state.reportFilters.startDate, state.reportFilters.endDate);
+  state.report = buildReport(employee, state.reportFilters.startDate, state.reportFilters.endDate, state.reportFilters.company);
+  if (state.report.companyFilter) {
+    renderCompanyReport();
+    return;
+  }
   const netInfo = describeNetBalance(state.report.netBalanceMinutes);
   dom.reportSummary.innerHTML = `
     <div class="metric-grid">
@@ -674,6 +701,55 @@ function renderReportFromState() {
             <td colspan="5"><strong>${formatMinutesSigned(state.report.netBalanceMinutes)} — ${describeNetBalance(state.report.netBalanceMinutes).label}</strong></td>
           </tr>
         </tfoot>
+      </table>
+    </div>
+  `;
+}
+
+function renderCompanyReport() {
+  const report = state.report;
+  const activeDays = report.days.filter((day) => day.companyWorkedMinutes > 0);
+  dom.reportSummary.innerHTML = `
+    <div class="metric-grid">
+      <article class="metric"><span class="metric-label">Empresa</span><strong>${escapeHtml(report.companyFilter)}</strong><p>${escapeHtml(report.employee.name)}</p></article>
+      <article class="metric"><span class="metric-label">Horas trabalhadas</span><strong>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</strong><p>No período selecionado</p></article>
+      <article class="metric"><span class="metric-label">Dias com atividade</span><strong>${activeDays.length}</strong><p>${formatDate(report.startDate)} a ${formatDate(report.endDate)}</p></article>
+    </div>
+    <div class="hint-box top-gap">
+      <strong>Relatório por empresa</strong>
+      <p>Este filtro apresenta somente o tempo efetivamente trabalhado na empresa selecionada. Carga prevista, extras, déficit e banco de horas permanecem no relatório Geral.</p>
+    </div>
+    <div class="toolbar start top-gap">
+      <button id="downloadReportButton" class="primary-btn" type="button">Baixar CSV</button>
+      <button id="printReportButton" class="primary-btn" type="button">Imprimir Relatório</button>
+    </div>
+  `;
+
+  document.getElementById("downloadReportButton").addEventListener("click", downloadReportCsv);
+  document.getElementById("printReportButton").addEventListener("click", printReport);
+
+  if (!activeDays.length) {
+    dom.reportTable.innerHTML = '<div class="hint-box"><p>Nenhuma hora trabalhada nesta empresa durante o período selecionado.</p></div>';
+    return;
+  }
+
+  dom.reportTable.innerHTML = `
+    <div class="table-wrap top-gap">
+      <table>
+        <thead><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Empresa</th><th>Períodos trabalhados</th><th>Horas trabalhadas</th></tr></thead>
+        <tbody>
+          ${activeDays.map((day) => `
+            <tr>
+              <td>${formatDate(day.date)}</td>
+              <td>${day.weekDay}</td>
+              <td><span class="tag">${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</span></td>
+              <td>${escapeHtml(report.companyFilter)}</td>
+              <td>${formatCompanySegments(day.companySegments)}</td>
+              <td><strong>${formatMinutesClock(day.companyWorkedMinutes)}</strong></td>
+            </tr>
+          `).join("")}
+        </tbody>
+        <tfoot><tr class="report-totals"><td colspan="5"><strong>TOTAL NA EMPRESA</strong></td><td><strong>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</strong></td></tr></tfoot>
       </table>
     </div>
   `;
@@ -1027,6 +1103,7 @@ function onGenerateReport(event) {
   try {
     const formData = new FormData(dom.reportForm);
     const employeeId = String(formData.get("employeeId") || "");
+    const company = String(formData.get("company") || "").trim();
     const startDate = String(formData.get("startDate") || "");
     const endDate = String(formData.get("endDate") || "");
 
@@ -1034,7 +1111,10 @@ function onGenerateReport(event) {
     if (!startDate || !endDate) throw new Error("Informe o período do relatório.");
     if (startDate > endDate) throw new Error("A data inicial não pode ser maior que a final.");
 
-    state.reportFilters = { employeeId, startDate, endDate };
+    const availableCompanies = getReportCompanies(employeeId);
+    if (company && !availableCompanies.includes(company)) throw new Error("Selecione uma empresa válida para o colaborador.");
+
+    state.reportFilters = { employeeId, company, startDate, endDate };
     renderReportFromState();
   } catch (error) {
     toast(error.message);
@@ -1080,6 +1160,10 @@ function importBackup(event) {
 function downloadReportCsv() {
   if (!state.report) {
     toast("Gere um relatório antes de exportar.");
+    return;
+  }
+  if (state.report.companyFilter) {
+    downloadCompanyReportCsv();
     return;
   }
 
@@ -1137,7 +1221,37 @@ function downloadReportCsv() {
   toast("Relatório exportado em CSV.");
 }
 
-function buildReport(employee, startDate, endDate) {
+function downloadCompanyReportCsv() {
+  const report = state.report;
+  const activeDays = report.days.filter((day) => day.companyWorkedMinutes > 0);
+  const rows = [
+    ["Relatório de Horas por Empresa"],
+    [],
+    ["Colaborador", report.employee.name],
+    ["Setor", report.employee.department || "Não informado"],
+    ["Empresa", report.companyFilter],
+    ["Período", `${formatDate(report.startDate)} a ${formatDate(report.endDate)}`],
+    ["Total de horas trabalhadas", formatMinutesClock(report.totalCompanyWorkedMinutes)],
+    [],
+    ["Data", "Dia", "Tipo", "Empresa", "Períodos trabalhados", "Horas trabalhadas"],
+    ...activeDays.map((day) => [
+      formatDate(day.date),
+      day.weekDay,
+      day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga"),
+      report.companyFilter,
+      formatCompanySegmentsText(day.companySegments),
+      formatMinutesClock(day.companyWorkedMinutes),
+    ]),
+    ["TOTAL", "", "", report.companyFilter, "", formatMinutesClock(report.totalCompanyWorkedMinutes)],
+  ];
+  const csv = `\uFEFF${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const fileName = `relatorio-${slugify(report.employee.name)}-${slugify(report.companyFilter)}-${report.startDate}-${report.endDate}.csv`;
+  downloadBlob(blob, fileName);
+  toast("Relatório por empresa exportado em CSV.");
+}
+
+function buildReport(employee, startDate, endDate, companyFilter = "") {
   const punches = getPunchesForRange(employee.id, startDate, endDate);
   const grouped = groupPunchesByDay(punches);
   const days = enumerateDates(startDate, endDate).map((dateKey) => summarizeDay(employee, dateKey, grouped.get(dateKey) || []));
@@ -1146,9 +1260,16 @@ function buildReport(employee, startDate, endDate) {
   const totalOvertimeSundayHolidayMinutes = days.reduce((total, day) => total + day.overtimeSundayHolidayMinutes, 0);
   const totalOvertimeMinutes = totalOvertimeWeekdayMinutes + totalOvertimeSundayHolidayMinutes;
   const totalMissingMinutes = days.reduce((total, day) => total + day.missingMinutes, 0);
+  days.forEach((day) => {
+    day.companySegments = companyFilter
+      ? day.workSegments.filter((segment) => segment.company === companyFilter)
+      : [];
+    day.companyWorkedMinutes = day.companySegments.reduce((total, segment) => total + segment.minutes, 0);
+  });
 
   return {
     employee,
+    companyFilter,
     startDate,
     endDate,
     expectedMinutes: days.reduce((total, day) => total + day.expectedMinutes, 0),
@@ -1157,6 +1278,7 @@ function buildReport(employee, startDate, endDate) {
     totalOvertimeWeekdayMinutes,
     totalOvertimeSundayHolidayMinutes,
     totalMissingMinutes,
+    totalCompanyWorkedMinutes: days.reduce((total, day) => total + day.companyWorkedMinutes, 0),
     // Saldo Líquido (Banco de Horas): Extras - Déficit. Positivo = credor.
     netBalanceMinutes: totalOvertimeMinutes - totalMissingMinutes,
     toleranceDays: days.filter((day) => day.toleranceApplied).length,
@@ -1189,6 +1311,7 @@ function summarizeDay(employee, dateKey, punches) {
     }
     workedMinutes = Math.max(0, workedMinutes);
   }
+  const workSegments = buildWorkSegments(byType, employee.journeyType);
 
   const isSunday = dayOfWeek === 0;
   const isFuture = dateKey > todayKey();
@@ -1259,8 +1382,38 @@ function summarizeDay(employee, dateKey, punches) {
     overtimeSundayHolidayMinutes,
     missingMinutes,
     company: companies.join(" / "),
+    workSegments,
     times,
   };
+}
+
+function buildWorkSegments(byType, journeyType) {
+  const segments = [];
+  if (journeyType === "meio-periodo") {
+    addWorkSegment(segments, byType.clock_in, byType.clock_out);
+    return segments;
+  }
+
+  if (byType.lunch_out && byType.lunch_in) {
+    addWorkSegment(segments, byType.clock_in, byType.lunch_out);
+    addWorkSegment(segments, byType.lunch_in, byType.clock_out);
+  } else {
+    addWorkSegment(segments, byType.clock_in, byType.clock_out);
+  }
+  return segments;
+}
+
+function addWorkSegment(segments, startPunch, endPunch) {
+  if (!startPunch || !endPunch) return;
+  const minutes = diffMinutes(new Date(startPunch.timestamp), new Date(endPunch.timestamp));
+  if (minutes <= 0) return;
+  segments.push({
+    company: startPunch.company || endPunch.company || "",
+    start: startPunch.timestamp,
+    end: endPunch.timestamp,
+    minutes,
+    companyMismatch: Boolean(startPunch.company && endPunch.company && startPunch.company !== endPunch.company),
+  });
 }
 
 async function addPunch(payload, options = { enforceSequence: false }) {
@@ -1509,6 +1662,7 @@ function brazilianHolidays(year) {
     { date: toDateKeyLocal(new Date(year, 3, 21, 12)), name: "Tiradentes" },
     { date: toDateKeyLocal(new Date(year, 4, 1, 12)), name: "Dia do Trabalho" },
     { date: toDateKeyLocal(addDays(easter, 60)), name: "Corpus Christi" },
+    { date: toDateKeyLocal(new Date(year, 7, 4, 12)), name: "Aniversário de Brusque" },
     { date: toDateKeyLocal(new Date(year, 8, 7, 12)), name: "Independência do Brasil" },
     { date: toDateKeyLocal(new Date(year, 9, 12, 12)), name: "Nossa Senhora Aparecida" },
     { date: toDateKeyLocal(new Date(year, 10, 2, 12)), name: "Finados" },
@@ -1641,6 +1795,10 @@ function printReport() {
     toast("Gere um relatório antes de imprimir.");
     return;
   }
+  if (state.report.companyFilter) {
+    printCompanyReport();
+    return;
+  }
 
   const report = state.report;
   const netInfo = describeNetBalance(report.netBalanceMinutes);
@@ -1770,6 +1928,39 @@ function printReport() {
   printWindow.document.close();
 }
 
+function printCompanyReport() {
+  const report = state.report;
+  const activeDays = report.days.filter((day) => day.companyWorkedMinutes > 0);
+  const rows = activeDays.map((day) => `
+    <tr>
+      <td>${formatDate(day.date)}</td>
+      <td>${day.weekDay}</td>
+      <td>${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</td>
+      <td>${escapeHtml(report.companyFilter)}</td>
+      <td>${formatCompanySegments(day.companySegments)}</td>
+      <td>${formatMinutesClock(day.companyWorkedMinutes)}</td>
+    </tr>
+  `).join("");
+  const html = `<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Horas por Empresa - ${escapeHtml(report.employee.name)}</title>
+<style>
+*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111;margin:24px}h1{font-size:16px;margin:0 0 3px}h2{font-size:12px;margin:0 0 14px;font-weight:normal;color:#444}.header{display:grid;grid-template-columns:1fr 1fr;gap:5px 24px;margin-bottom:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:5px;text-align:center}th,tfoot td{background:#eee;font-weight:bold}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:48px}.signatures div{border-top:1px solid #111;text-align:center;padding-top:4px}@media print{body{margin:8mm}}
+</style></head><body>
+<h1>Relatório de Horas por Empresa</h1><h2>Tempo efetivamente trabalhado na empresa selecionada</h2>
+<div class="header"><span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span><span><strong>Setor:</strong> ${escapeHtml(report.employee.department || "Não informado")}</span><span><strong>Empresa:</strong> ${escapeHtml(report.companyFilter)}</span><span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span><span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span></div>
+<table><thead><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Empresa</th><th>Períodos trabalhados</th><th>Horas</th></tr></thead><tbody>${rows || '<tr><td colspan="6">Nenhuma hora encontrada.</td></tr>'}</tbody><tfoot><tr><td colspan="5">TOTAL NA EMPRESA</td><td>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</td></tr></tfoot></table>
+<div class="signatures"><div>Assinatura do Colaborador</div><div>Assinatura do Empregador / Responsável</div></div>
+<script>window.addEventListener("load",()=>window.print());<\/script></body></html>`;
+  const printWindow = window.open("", "_blank");
+  if (!printWindow) {
+    toast("Permita pop-ups para imprimir o relatório.");
+    return;
+  }
+  printWindow.document.open();
+  printWindow.document.write(html);
+  printWindow.document.close();
+}
+
 function describePunchActivity(punch, includeEmployee) {
   const employee = findUserById(punch.employeeId);
   const prefix = includeEmployee && employee ? `${employee.name} • ` : "";
@@ -1788,6 +1979,26 @@ function slugify(value) {
 function escapeCsvCell(value) {
   const text = String(value !== null && value !== undefined ? value : "");
   return /[;"\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function escapeHtml(value) {
+  return String(value !== null && value !== undefined ? value : "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function formatCompanySegmentsText(segments) {
+  return segments.map((segment) => {
+    const period = `${formatTime(new Date(segment.start))} - ${formatTime(new Date(segment.end))}`;
+    return segment.companyMismatch ? `${period} (empresa divergente no fechamento)` : period;
+  }).join(" / ");
+}
+
+function formatCompanySegments(segments) {
+  return escapeHtml(formatCompanySegmentsText(segments)) || "-";
 }
 
 function downloadBlob(blob, fileName) {

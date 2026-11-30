@@ -12,7 +12,9 @@ const source = fs.readFileSync(appPath, "utf8")
 ;globalThis.__appTest = {
   state, outbox, buildReport, brazilianHolidays, getReportCompanies, addPunch, addExtraPeriod,
   revertPunch, getNextExpectedPunch, getPunchesForDay, apiFetchAll, apiRequest, flushOutbox,
-  pendingCount, renderPunchTable, summarizeDay,
+  pendingCount, renderPunchTable, summarizeDay, authState, loadOutbox, signIn, refreshSession,
+  getAccessToken, mustChangePassword, loginToEmail, purgeLegacyStorage, adoptLegacyOutbox, persistRevert,
+  mergePendingInto, normalizeDatabase, normalizeUser, persistPunches,
 };
 `);
 
@@ -58,13 +60,13 @@ const app = context.__appTest;
 const { state, buildReport, brazilianHolidays, getReportCompanies } = app;
 
 // --- stubs de rede ---
-const okResponse = (body = []) => ({ ok: true, status: 200, json: async () => body, text: async () => "" });
-const errorResponse = (status) => ({ ok: false, status, json: async () => ({}), text: async () => `erro ${status}` });
+const okResponse = (body = []) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+const errorResponse = (status, body = null) => ({ ok: false, status, json: async () => body || {}, text: async () => (body ? JSON.stringify(body) : `erro ${status}`) });
 let fetchCalls = [];
 function setFetch(handler) {
   fetchCalls = [];
   context.fetch = async (url, init = {}) => {
-    fetchCalls.push({ url, method: init.method || "GET" });
+    fetchCalls.push({ url, method: init.method || "GET", headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : null });
     return handler(url, init);
   };
 }
@@ -110,6 +112,9 @@ async function run() {
   state.db = { version: 2, users: [admin, employee], punches: [] };
   state.me = admin;
   state.cloudStatus = "online";
+  const farFuture = Math.floor(Date.now() / 1000) + 3600;
+  app.authState.session = { accessToken: "tok-admin", refreshToken: "ref-admin", expiresAt: farFuture, user: { id: "auth-admin" } };
+  app.loadOutbox(admin.id);
 
   // ===== Regressão: relatório por empresa, feriado e tolerância =====
   state.db.punches = [
@@ -259,17 +264,117 @@ async function run() {
   assert.equal(syncedOffline, false, "sem rede a escrita fica pendente");
   assert.equal(app.pendingCount(), 1);
   assert.equal(state.db.punches.length, 1, "a batida fica registrada localmente");
-  assert.ok(JSON.parse(storage.get("inova-ponto-outbox-v1")).punches[state.db.punches[0].id], "pendência persistida");
+  assert.ok(JSON.parse(storage.get("inova-ponto-outbox-v3:admin-1")).inserts[state.db.punches[0].id], "pendência persistida na fila do próprio usuário");
   clearTimeout(app.outbox.retryTimer);
   app.outbox.retryTimer = null;
   setFetch(() => okResponse([]));
   assert.equal(await app.flushOutbox(), true, "reenvio ao voltar a rede");
   assert.equal(app.pendingCount(), 0);
   const posted = fetchCalls.find((call) => call.method === "POST");
-  assert.ok(posted, "upsert enviado ao Supabase");
+  assert.ok(posted, "inserção enviada ao Supabase");
+  assert.equal(posted.headers.Prefer, "resolution=ignore-duplicates,return=minimal", "inserção idempotente sem exigir UPDATE (RLS do colaborador)");
+  assert.equal(posted.headers.Authorization, "Bearer tok-admin", "requisição autenticada com o token da sessão");
+  assert.ok(!("receivedAt" in posted.body[0]), "carimbo do servidor não é enviado pelo cliente");
 
+  // ===== Fase 2: autenticação =====
+  assert.equal(app.loginToEmail("  WLange "), "wlange@ponto.inovasolucoes.app", "login vira e-mail técnico");
+  setFetch((url, init) => {
+    if (url.includes("/auth/v1/token?grant_type=password")) {
+      const body = JSON.parse(init.body);
+      return body.password === "certa"
+        ? okResponse({ access_token: "tok-novo", refresh_token: "ref-novo", expires_in: 3600, user: { id: "auth-x", app_metadata: { must_change_password: true } } })
+        : errorResponse(400, { error_code: "invalid_credentials", msg: "Invalid login credentials" });
+    }
+    return okResponse([]);
+  });
+  await assert.rejects(app.signIn("wlange", "errada"), (error) => error.status === 400 && error.code === "invalid_credentials");
+  const session = await app.signIn("wlange", "certa");
+  assert.equal(session.accessToken, "tok-novo");
+  assert.ok(storage.get("inova-ponto-auth-v3").includes("ref-novo"), "sessão persistida");
+  assert.equal(fetchCalls[1].headers.Authorization, undefined, "login não envia token antigo");
+  assert.equal(app.mustChangePassword(session.user), true, "troca obrigatória detectada");
+  assert.equal(app.mustChangePassword({ app_metadata: { must_change_password: true }, user_metadata: { password_changed_at: "2026-11-30" } }), false);
+
+  // Token expirado é renovado antes da chamada; 401 do servidor renova uma vez e repete.
+  app.authState.session = { accessToken: "tok-velho", refreshToken: "ref-1", expiresAt: Math.floor(Date.now() / 1000) + 10, user: { id: "auth-admin" } };
+  let rest401 = 0;
+  setFetch((url, init) => {
+    if (url.includes("grant_type=refresh_token")) return okResponse({ access_token: `tok-r${fetchCalls.length}`, refresh_token: "ref-2", expires_in: 3600 });
+    if (url.includes("/rest/v1/") && ++rest401 === 2) return errorResponse(401, { message: "JWT expired" });
+    return okResponse([{ ok: 1 }]);
+  });
+  await Promise.all([app.getAccessToken(), app.getAccessToken(), app.getAccessToken()]);
+  assert.equal(fetchCalls.filter((call) => call.url.includes("refresh_token")).length, 1, "renovação única para chamadas simultâneas");
+  await app.apiRequest("punches?select=id");
+  await app.apiRequest("punches?select=id");
+  assert.equal(fetchCalls.filter((call) => call.url.includes("refresh_token")).length, 2, "401 do servidor provoca nova renovação");
+  assert.ok(fetchCalls.at(-1).headers.Authorization.startsWith("Bearer tok-r"), "repetição usa o token renovado");
+
+  // Refresh recusado: sessão encerrada sem retry infinito.
+  app.authState.session = { accessToken: "a", refreshToken: "revogado", expiresAt: 0, user: { id: "auth-admin" } };
+  setFetch(() => errorResponse(400, { error_code: "refresh_token_not_found" }));
+  await assert.rejects(app.apiRequest("punches?select=id"), (error) => error.code === "session_expired");
+  assert.equal(app.authState.session, null, "sessão local apagada");
+  assert.equal(state.me, null, "usuário volta para a tela de login");
+  state.db = { version: 2, users: [admin, employee], punches: [] };
+  state.me = admin;
+  state.cloudStatus = "online";
+  app.authState.session = { accessToken: "tok-admin", refreshToken: "ref-admin", expiresAt: farFuture, user: { id: "auth-admin" } };
+
+  // ===== Fase 2: fila por usuário, reversão e recusa definitiva =====
+  state.db.punches = regularDay("2026-08-18");
+  app.loadOutbox(admin.id);
+  setFetch((url, init) => {
+    if (init.method === "PATCH") return okResponse([{ id: "2026-08-18-4", revertedAt: "2026-11-30T10:00:00.000Z", revertedBy: "admin-1" }]);
+    return okResponse([]);
+  });
+  await app.revertPunch("2026-08-18-4", "Saída errada", admin.id);
+  const patch = fetchCalls.find((call) => call.method === "PATCH");
+  assert.ok(patch.url.includes("id=eq.2026-08-18-4") && patch.url.includes("revertedAt=is.null"), "reversão só atinge registro ativo");
+  assert.deepEqual(Object.keys(patch.body).sort(), ["revertReason", "revertedAt"], "reversão envia só os campos de auditoria");
+  assert.equal(state.db.punches.find((p) => p.id === "2026-08-18-4").revertedAt, "2026-11-30T10:00:00.000Z", "horário do servidor prevalece");
+
+  // Reversão de batida ainda não enviada viaja junto com a inserção.
+  setFetch(() => { throw new TypeError("Failed to fetch"); });
+  await app.addPunch({ employeeId: employee.id, punchType: "clock_in", company: "Empresa A", timestamp: new Date("2026-08-19T08:00:00-03:00").toISOString(), source: "admin" });
+  const offlinePunch = state.db.punches.at(-1);
+  await app.revertPunch(offlinePunch.id, "Duplicada", admin.id);
+  assert.equal(Object.keys(app.outbox.pending.reverts).length, 0);
+  assert.equal(app.outbox.pending.inserts[offlinePunch.id].revertReason, "Duplicada");
+  clearTimeout(app.outbox.retryTimer); app.outbox.retryTimer = null;
+
+  // Recusa definitiva (403/400) isola o registro e não trava os demais.
+  app.loadOutbox(admin.id);
+  app.outbox.pending.inserts = {};
+  const good = punch("bom", "clock_in", "Empresa A", "2026-08-20T08:00:00-03:00");
+  const bad = punch("ruim", "clock_in", "Empresa A", "2026-08-21T08:00:00-03:00");
+  state.db.punches.push(good, bad);
+  setFetch((url, init) => {
+    const body = init.body ? JSON.parse(init.body) : [];
+    return body.some((row) => row.id === "ruim") ? errorResponse(403, { message: "Colaborador só registra o próprio ponto." }) : okResponse([]);
+  });
+  context.toast = () => {};
+  assert.equal(await app.persistPunches([good, bad]), true, "fila esvaziada");
+  assert.equal(app.outbox.rejected.length, 1);
+  assert.equal(app.outbox.rejected[0].id, "ruim");
+  assert.ok(fetchCalls.some((call) => call.method === "POST" && call.body.length === 1 && call.body[0].id === "bom"), "registro válido enviado isoladamente");
+
+  // ===== Fase 2: armazenamento legado da v7 =====
+  storage.set("inova-ponto-browser-db-v2", JSON.stringify({ users: [{ username: "x", password: "segredo" }] }));
+  storage.set("inova-ponto-browser-session-v2", "admin-1");
+  app.purgeLegacyStorage();
+  assert.ok(!storage.has("inova-ponto-browser-db-v2"), "cache antigo com senhas apagado");
+  assert.ok(!storage.has("inova-ponto-browser-session-v2"));
+  assert.equal("password" in app.normalizeUser({ id: "u", username: "u", password: "segredo" }), false, "perfil normalizado nunca carrega senha");
+
+  storage.set("inova-ponto-outbox-v1", JSON.stringify({ users: {}, punches: { legado: punch("legado", "clock_in", "Empresa A", "2026-08-22T08:00:00-03:00") } }));
+  app.loadOutbox(employee.id);
+  app.adoptLegacyOutbox(employee);
+  assert.ok(app.outbox.pending.inserts.legado, "batida offline da v7 entra na fila do dono");
+  assert.ok(!storage.has("inova-ponto-outbox-v1"), "fila antiga removida após adoção");
   clearTimeout(app.outbox.retryTimer);
-  console.log("Testes concluídos com sucesso: regressão, horas extras, reversão auditável, XSS, paginação, retry e outbox.");
+
+  console.log("Testes concluídos com sucesso: regressão, horas extras, reversão auditável, XSS, paginação, retry, outbox, autenticação e fila por usuário.");
 }
 
 run().catch((error) => {

@@ -16,7 +16,7 @@ declare
   -- ------------------------- parâmetros -------------------------
   v_dominio            text   := 'ponto.inovasolucoes.app';
   v_admin_mantido      text   := 'admin-id-primario';
-  v_admin_senha_de     text   := '6aa0678f-55d1-4ca5-aefc-cc55b3b18c90';
+  v_admin_senha_de     text   := 'admin-id-primario';  -- senha própria do admin original (confirmado pelo Willian em 30/11)
   v_desativar          text[] := array['6aa0678f-55d1-4ca5-aefc-cc55b3b18c90'];
   -- ---------------------------------------------------------------
   r                record;

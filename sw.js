@@ -1,9 +1,9 @@
-const CACHE_NAME = "inova-ponto-pwa-v5"; // Mudança de versão obriga a baixar o código novo
+const CACHE_NAME = "inova-ponto-pwa-v6"; // Mudança de versão obriga a baixar o código novo
 const APP_ASSETS = [
   "./",
   "./index.html",
   "./styles.css",
-  "./app.js?v=5",
+  "./app.js?v=6",
   "./manifest.webmanifest",
   "./logo-inova-white.png",
   "./icons/icon-192.png",
@@ -35,13 +35,21 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") {
     return;
   }
+  // Somente arquivos da própria aplicação. Chamadas ao Supabase (outra origem)
+  // nunca passam pelo cache: dado de ponto servido do cache seria dado velho
+  // apresentado como atual.
+  if (new URL(event.request.url).origin !== self.location.origin) {
+    return;
+  }
 
   event.respondWith(
     // Tenta baixar da internet primeiro (para ter o código atualizado do GitHub)
     fetch(event.request)
       .then((response) => {
-        const responseClone = response.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+        if (response.ok) {
+          const responseClone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
+        }
         return response;
       })
       .catch(() => {

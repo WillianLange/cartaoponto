@@ -244,6 +244,41 @@
                 <button type="submit" class="primary-btn">Inserir Batida</button>
               </div>
             </form>
+
+            <h3 class="top-gap">Lançar Horas Extras</h3>
+            <form id="extraPunchForm" class="card-form">
+              <div class="input-group">
+                <label for="extraEmployee">Colaborador</label>
+                <select id="extraEmployee" name="employeeId" required></select>
+              </div>
+              <div class="form-row">
+                <div class="input-group">
+                  <label for="extraDate">Data</label>
+                  <input type="date" id="extraDate" name="date" required>
+                </div>
+                <div class="input-group">
+                  <label for="extraStart">Início</label>
+                  <input type="time" id="extraStart" name="startTime" required>
+                </div>
+                <div class="input-group">
+                  <label for="extraEnd">Fim</label>
+                  <input type="time" id="extraEnd" name="endTime" required>
+                </div>
+              </div>
+              <div class="input-group">
+                <label for="extraCompany">Empresa</label>
+                <select id="extraCompany" name="company" required></select>
+              </div>
+              <div class="input-group">
+                <label for="extraNotes">Justificativa</label>
+                <textarea id="extraNotes" name="notes" rows="2" required placeholder="Ex.: Atendimento a parada de máquina solicitado pela gerência"></textarea>
+                <small>Disponível apenas em dias com a jornada regular fechada (saída registrada). O período não pode sobrepor a jornada nem outras extras e é computado integralmente, sem tolerância.</small>
+              </div>
+              <div id="extraDayPreview" class="hint-box"></div>
+              <div class="toolbar">
+                <button type="submit" class="primary-btn">Lançar Extras</button>
+              </div>
+            </form>
           </div>
           <div class="grid-col">
             <h3>Reverter Apontamentos</h3>
@@ -331,6 +366,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

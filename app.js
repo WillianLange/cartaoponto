@@ -8,29 +8,235 @@ const supabaseHeaders = {
   "Content-Type": "application/json"
 };
 
-async function apiUpsertUsers(users) {
-  if (!users || users.length === 0) return;
-  return fetch(`${SUPABASE_URL}/rest/v1/users`, {
-    method: 'POST',
-    headers: { ...supabaseHeaders, "Prefer": "resolution=merge-duplicates" },
-    body: JSON.stringify(users)
-  }).catch(err => console.error("Supabase Error:", err));
+// --- RESILIÊNCIA DE REDE ---
+// O banco remoto é tratado como instável: toda chamada tem timeout agressivo,
+// retry com backoff exponencial (somente falhas transitórias) e as escritas
+// passam por uma fila local (outbox) que garante que nenhuma batida se perca.
+const API_TIMEOUT_MS = 10000;
+const API_MAX_RETRIES = 3;
+const API_BACKOFF_BASE_MS = 500;
+const API_BACKOFF_MAX_MS = 8000;
+const API_PAGE_SIZE = 1000; // Limite padrão de linhas por resposta do Supabase.
+const API_WRITE_CHUNK = 500;
+const OUTBOX_KEY = "inova-ponto-outbox-v1";
+const OUTBOX_RETRY_MAX_MS = 5 * 60 * 1000;
+
+const USER_COLUMNS = ["id", "name", "username", "password", "role", "journeyType", "department", "workSchedule", "expectedHoursWeekly", "isActive", "createdAt", "updatedAt", "companies"];
+const PUNCH_COLUMNS = ["id", "employeeId", "punchType", "timestamp", "source", "notes", "createdAt", "company", "pairId", "revertedAt", "revertedBy", "revertReason"];
+
+class ApiError extends Error {
+  constructor(message, status, retryable) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.retryable = retryable;
+  }
 }
 
-async function apiUpsertPunches(punches) {
-  if (!punches || punches.length === 0) return;
-  return fetch(`${SUPABASE_URL}/rest/v1/punches`, {
-    method: 'POST',
-    headers: { ...supabaseHeaders, "Prefer": "resolution=merge-duplicates" },
-    body: JSON.stringify(punches)
-  }).catch(err => console.error("Supabase Error:", err));
+function logEvent(level, event, data = {}) {
+  const entry = { ts: new Date().toISOString(), level, event, ...data };
+  const sink = level === "error" ? console.error : level === "warn" ? console.warn : console.info;
+  sink("[cartao-ponto]", JSON.stringify(entry));
 }
 
-async function apiDeletePunch(punchId) {
-  return fetch(`${SUPABASE_URL}/rest/v1/punches?id=eq.${punchId}`, {
-    method: 'DELETE',
-    headers: supabaseHeaders
-  }).catch(err => console.error("Supabase Error:", err));
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function backoffDelay(attempt) {
+  const exp = Math.min(API_BACKOFF_MAX_MS, API_BACKOFF_BASE_MS * 2 ** attempt);
+  return Math.round(exp / 2 + Math.random() * (exp / 2)); // jitter
+}
+
+async function apiRequest(path, { method = "GET", headers = {}, body, timeoutMs = API_TIMEOUT_MS, retries = API_MAX_RETRIES, correlationId = makeId() } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+    try {
+      const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+        method,
+        headers: { ...supabaseHeaders, ...headers },
+        body,
+        signal: controller.signal,
+      });
+      if (response.ok) return response;
+      const detail = await response.text().catch(() => "");
+      throw new ApiError(`HTTP ${response.status} ${detail.slice(0, 200)}`.trim(), response.status, response.status >= 500 || response.status === 429);
+    } catch (error) {
+      const apiError = error instanceof ApiError
+        ? error
+        : new ApiError(error && error.name === "AbortError" ? `Tempo limite de ${timeoutMs / 1000}s excedido` : String((error && error.message) || error), 0, true);
+      logEvent("warn", "api_request_failed", {
+        correlationId, method, path: path.split("?")[0], attempt, status: apiError.status, elapsedMs: Date.now() - startedAt, message: apiError.message,
+      });
+      if (!apiError.retryable || attempt >= retries) throw apiError;
+      await sleep(backoffDelay(attempt));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+// Leitura paginada: o Supabase corta respostas em 1.000 linhas sem avisar.
+// A ordenação estável (timestamp + id) garante páginas sem buracos nem repetição.
+// O laço só termina com uma página vazia, o que também cobre servidores
+// configurados com limite menor que API_PAGE_SIZE.
+async function apiFetchAll(table, { order = "id.asc", filter = "", pageSize = API_PAGE_SIZE, correlationId = makeId() } = {}) {
+  const rows = [];
+  for (let offset = 0; ; ) {
+    const query = `${table}?select=*${filter ? `&${filter}` : ""}&order=${order}&limit=${pageSize}&offset=${offset}`;
+    const page = await (await apiRequest(query, { correlationId })).json();
+    if (!Array.isArray(page) || page.length === 0) break;
+    rows.push(...page);
+    offset += page.length;
+  }
+  return rows;
+}
+
+function pickColumns(record, columns) {
+  return Object.fromEntries(columns.map((column) => [column, record[column] === undefined ? null : record[column]]));
+}
+
+async function apiUpsert(table, records, options = {}) {
+  const columns = table === "users" ? USER_COLUMNS : PUNCH_COLUMNS;
+  for (let index = 0; index < records.length; index += API_WRITE_CHUNK) {
+    const chunk = records.slice(index, index + API_WRITE_CHUNK).map((record) => pickColumns(record, columns));
+    await apiRequest(table, {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify(chunk),
+      ...options,
+    });
+  }
+}
+
+// --- OUTBOX (fila local de escritas pendentes) ---
+// Escritas são idempotentes (upsert por id), então reenvio é seguro.
+// A fila guarda a versão mais recente de cada registro.
+const outbox = {
+  pending: { users: {}, punches: {} },
+  flushing: null,
+  retryTimer: null,
+  retryAttempt: 0,
+  lastError: "",
+};
+
+function loadOutbox() {
+  try {
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    outbox.pending = {
+      users: (parsed && parsed.users) || {},
+      punches: (parsed && parsed.punches) || {},
+    };
+  } catch (error) {
+    logEvent("error", "outbox_load_failed", { message: error.message });
+    outbox.pending = { users: {}, punches: {} };
+  }
+}
+
+function saveOutbox() {
+  localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox.pending));
+}
+
+function pendingCount() {
+  return Object.keys(outbox.pending.users).length + Object.keys(outbox.pending.punches).length;
+}
+
+function enqueueWrites(table, records) {
+  records.forEach((record) => {
+    outbox.pending[table][record.id] = JSON.parse(JSON.stringify(record));
+  });
+  saveOutbox();
+}
+
+// Persiste localmente, enfileira e tenta sincronizar. Retorna true se a nuvem confirmou.
+async function persistRecords(table, records) {
+  if (!records.length) return true;
+  enqueueWrites(table, records);
+  persistDatabase();
+  return flushOutbox();
+}
+
+async function flushOutbox() {
+  if (outbox.flushing) return outbox.flushing;
+  outbox.flushing = (async () => {
+    const correlationId = makeId();
+    try {
+      for (const table of ["users", "punches"]) { // usuários antes das batidas (FK)
+        const snapshot = Object.values(outbox.pending[table]);
+        if (!snapshot.length) continue;
+        await apiUpsert(table, snapshot, { correlationId });
+        snapshot.forEach((record) => {
+          const current = outbox.pending[table][record.id];
+          if (current && JSON.stringify(current) === JSON.stringify(record)) delete outbox.pending[table][record.id];
+        });
+        saveOutbox();
+      }
+      outbox.retryAttempt = 0;
+      outbox.lastError = "";
+      state.cloudStatus = "online";
+      return pendingCount() === 0;
+    } catch (error) {
+      outbox.lastError = error.message;
+      logEvent("error", "outbox_flush_failed", { correlationId, pending: pendingCount(), message: error.message });
+      if (error.retryable !== false) state.cloudStatus = "offline";
+      scheduleOutboxRetry();
+      return false;
+    } finally {
+      outbox.flushing = null;
+      renderStorageBadge();
+    }
+  })();
+  return outbox.flushing;
+}
+
+function scheduleOutboxRetry() {
+  if (outbox.retryTimer || !pendingCount()) return;
+  const delay = Math.min(OUTBOX_RETRY_MAX_MS, backoffDelay(outbox.retryAttempt) * 4);
+  outbox.retryAttempt += 1;
+  outbox.retryTimer = setTimeout(() => {
+    outbox.retryTimer = null;
+    flushOutbox();
+  }, delay);
+}
+
+// Registros pendentes prevalecem sobre a cópia da nuvem (são mais recentes).
+function mergePendingInto(database) {
+  ["users", "punches"].forEach((table) => {
+    const pending = Object.values(outbox.pending[table]);
+    if (!pending.length) return;
+    const normalize = table === "users" ? normalizeUser : normalizePunch;
+    const byId = new Map(database[table].map((record) => [record.id, record]));
+    pending.map(normalize).filter(Boolean).forEach((record) => byId.set(record.id, record));
+    database[table] = Array.from(byId.values());
+  });
+  return database;
+}
+
+// Atualiza o estado local com as batidas do dia direto da nuvem, reduzindo
+// duplicidades entre dispositivos. Falha de rede não bloqueia a operação.
+async function refreshDayFromCloud(employeeId, dateKey) {
+  if (state.cloudStatus === "offline") return false;
+  try {
+    const start = parseDateKey(dateKey);
+    start.setHours(0, 0, 0, 0);
+    const end = addDays(start, 1);
+    end.setHours(0, 0, 0, 0);
+    const filter = `employeeId=eq.${encodeURIComponent(employeeId)}&timestamp=gte.${encodeURIComponent(start.toISOString())}&timestamp=lt.${encodeURIComponent(end.toISOString())}`;
+    const response = await apiRequest(`punches?select=*&${filter}`, { timeoutMs: 5000, retries: 1 });
+    const rows = await response.json();
+    const byId = new Map(state.db.punches.map((punch) => [punch.id, punch]));
+    rows.map(normalizePunch).filter(Boolean).forEach((punch) => {
+      if (!outbox.pending.punches[punch.id]) byId.set(punch.id, punch);
+    });
+    state.db.punches = Array.from(byId.values());
+    return true;
+  } catch (error) {
+    logEvent("warn", "day_refresh_failed", { employeeId, dateKey, message: error.message });
+    return false;
+  }
 }
 // ------------------------------
 
@@ -44,7 +250,37 @@ const PUNCH_TYPES = [
   { value: "clock_out", label: "Saída" },
 ];
 
-const PUNCH_LABELS = Object.fromEntries(PUNCH_TYPES.map((item) => [item.value, item.label]));
+// Períodos de hora extra lançados pelo administrador: um par início/fim
+// ligado por pairId. Não participam da sequência regular de batidas.
+const EXTRA_PUNCH_TYPES = [
+  { value: "extra_in", label: "Início hora extra" },
+  { value: "extra_out", label: "Fim hora extra" },
+];
+
+const PUNCH_LABELS = Object.fromEntries([...PUNCH_TYPES, ...EXTRA_PUNCH_TYPES].map((item) => [item.value, item.label]));
+const REGULAR_PUNCH_VALUES = new Set(PUNCH_TYPES.map((item) => item.value));
+
+function isRegularPunch(punch) {
+  return REGULAR_PUNCH_VALUES.has(punch.punchType);
+}
+
+function isExtraPunch(punch) {
+  return punch.punchType === "extra_in" || punch.punchType === "extra_out";
+}
+
+function isActivePunch(punch) {
+  return !punch.revertedAt;
+}
+
+function activePunches() {
+  return state.db.punches.filter(isActivePunch);
+}
+
+// Próxima batida regular esperada, ignorando extras lançadas pelo admin.
+function getNextExpectedPunch(employee, dayPunches) {
+  const regular = dayPunches.filter(isRegularPunch);
+  return getExpectedPunches(employee.journeyType)[regular.length] || null;
+}
 
 const JOURNEY_TYPES = {
   integral: { label: "Integral" }, 
@@ -94,6 +330,7 @@ const state = {
   adjustmentFilters: null,
   reportFilters: null,
   report: null,
+  cloudStatus: "unknown", // online | offline | unknown
 };
 
 const dom = {
@@ -123,6 +360,10 @@ const dom = {
   manualEmployee: document.getElementById("manualEmployee"),
   manualPunchType: document.getElementById("manualPunchType"),
   manualPunchCompany: document.getElementById("manualPunchCompany"),
+  extraPunchForm: document.getElementById("extraPunchForm"),
+  extraEmployee: document.getElementById("extraEmployee"),
+  extraCompany: document.getElementById("extraCompany"),
+  extraDayPreview: document.getElementById("extraDayPreview"),
   adjustmentFilterForm: document.getElementById("adjustmentFilterForm"),
   adjustmentEmployee: document.getElementById("adjustmentEmployee"),
   adjustmentSummary: document.getElementById("adjustmentSummary"),
@@ -152,8 +393,14 @@ bootstrap();
 async function bootstrap() {
   bindEvents(); // Garante que o evento de form (submit) seja capturado imediatamente
   try {
+    loadOutbox();
     state.db = await loadDatabase();
     await seedInitialData();
+    window.addEventListener("online", () => {
+      state.cloudStatus = "unknown";
+      flushOutbox();
+    });
+    if (pendingCount()) flushOutbox();
     renderBrandMessage();
     renderPunchTypeOptions();
     setInitialDates();
@@ -176,6 +423,9 @@ function bindEvents() {
   dom.cancelEditButton.addEventListener("click", resetEmployeeForm);
   dom.manualPunchForm.addEventListener("submit", onManualPunch);
   dom.manualEmployee.addEventListener("change", updateManualCompanySelector);
+  dom.extraPunchForm.addEventListener("submit", onExtraPunch);
+  dom.extraEmployee.addEventListener("change", onExtraContextChange);
+  dom.extraPunchForm.elements.date.addEventListener("change", onExtraContextChange);
   dom.adjustmentFilterForm.addEventListener("submit", onLoadAdjustments);
   dom.employeeList.addEventListener("click", onEmployeeListClick);
   dom.adjustmentList.addEventListener("click", onAdjustmentClick);
@@ -243,7 +493,7 @@ function showSection(sectionId) {
 
 function canAccessSection(sectionId) {
   if (!state.me) return false; // Não autenticado
-  if (["employeesSection", "reportsSection"].includes(sectionId)) {
+  if (["employeesSection", "adjustmentsSection", "reportsSection", "backupSection"].includes(sectionId)) {
     return state.me.role === "admin";
   }
   return true;
@@ -254,6 +504,7 @@ function setInitialDates() {
   const monthRange = currentMonthRange();
   dom.punchDayInput.value = today;
   dom.manualPunchForm.elements.date.value = today;
+  dom.extraPunchForm.elements.date.value = today;
   dom.adjustmentFilterForm.elements.date.value = today;
   dom.reportForm.elements.startDate.value = monthRange.start;
   dom.reportForm.elements.endDate.value = monthRange.end;
@@ -312,10 +563,10 @@ function buildAdminMetrics() {
 function buildEmployeeMetrics() {
   const weekRange = currentWeekRange();
   const monthRange = currentMonthRange();
-  const todaySummary = summarizeDay(state.me, todayKey(), getPunchesForDay(state.me.id, todayKey()));
   const todayPunches = getPunchesForDay(state.me.id, todayKey());
-  const expectedPunchesList = getExpectedPunches(state.me.journeyType);
-  const nextPunchObj = expectedPunchesList[todayPunches.length];
+  const todaySummary = summarizeDay(state.me, todayKey(), todayPunches);
+  const regularToday = todayPunches.filter(isRegularPunch);
+  const nextPunchObj = getNextExpectedPunch(state.me, todayPunches);
   const nextType = nextPunchObj ? nextPunchObj.label : "Jornada concluída";
   const weekReport = buildReport(state.me, weekRange.start, weekRange.end);
   const monthReport = buildReport(state.me, monthRange.start, monthRange.end);
@@ -324,7 +575,7 @@ function buildEmployeeMetrics() {
     { label: "Semana atual", value: formatMinutesClock(weekReport.totalWorkedMinutes), detail: `Extras ${formatMinutesClock(weekReport.totalOvertimeMinutes)}` },
     { label: "Mês atual", value: formatMinutesClock(monthReport.totalWorkedMinutes), detail: `Saldo ${formatMinutesSigned(monthReport.netBalanceMinutes)}` },
     { label: "Previsto hoje", value: formatMinutesClock(todaySummary.expectedMinutes), detail: todaySummary.holidayName || todaySummary.journeyDescription },
-    { label: "Próxima ação", value: nextType, detail: `${todayPunches.length} batida(s) registrada(s) hoje` },
+    { label: "Próxima ação", value: nextType, detail: `${regularToday.length} batida(s) registrada(s) hoje` },
   ];
 }
 
@@ -335,7 +586,7 @@ function renderTodayHighlight() {
     const started = employees.filter((employee) => getPunchesForDay(employee.id, today).length > 0).length;
     const completed = employees.filter((employee) => getPunchesForDay(employee.id, today).some((punch) => punch.punchType === "clock_out")).length;
     const pending = Math.max(0, employees.length - completed);
-    const latestPunch = [...state.db.punches]
+    const latestPunch = activePunches()
       .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
       .find((punch) => toDateKeyLocal(new Date(punch.timestamp)) === today);
 
@@ -347,7 +598,7 @@ function renderTodayHighlight() {
       </div>
       <div class="hint-box top-gap">
         <strong>Última movimentação</strong>
-        <p>${latestPunch ? describePunchActivity(latestPunch, true) : "Nenhum apontamento feito hoje."}</p>
+        <p>${latestPunch ? escapeHtml(describePunchActivity(latestPunch, true)) : "Nenhum apontamento feito hoje."}</p>
       </div>
     `;
     return;
@@ -356,18 +607,17 @@ function renderTodayHighlight() {
   const today = todayKey();
   const punches = getPunchesForDay(state.me.id, today);
   const summary = summarizeDay(state.me, today, punches);
-  const expectedPunchesList = getExpectedPunches(state.me.journeyType);
-  const nextPunchObj = expectedPunchesList[punches.length];
+  const nextPunchObj = getNextExpectedPunch(state.me, punches);
   const nextType = nextPunchObj ? nextPunchObj.label : "Jornada concluída";
 
   dom.todayHighlight.innerHTML = `
     <div class="highlight-panel">
       <strong>${formatDate(today)}</strong>
-      <p>${summary.holidayName || summary.journeyDescription}</p>
+      <p>${escapeHtml(summary.holidayName || summary.journeyDescription)}</p>
       <div class="metric-grid compact-metric-grid top-gap">
         <article class="metric mini-metric"><span class="metric-label">Trabalhado</span><strong>${formatMinutesClock(summary.workedMinutes)}</strong><p>Total calculado até agora</p></article>
         <article class="metric mini-metric"><span class="metric-label">Extras</span><strong>${formatMinutesClock(summary.overtimeMinutes)}</strong><p>Somente após cumprir o previsto</p></article>
-        <article class="metric mini-metric"><span class="metric-label">Próxima ação</span><strong>${nextType}</strong><p>${punches.length < expectedPunchesList.length ? "Batida disponível para hoje" : "Jornada finalizada"}</p></article>
+        <article class="metric mini-metric"><span class="metric-label">Próxima ação</span><strong>${nextType}</strong><p>${nextPunchObj ? "Batida disponível para hoje" : "Jornada finalizada"}</p></article>
       </div>
     </div>
   `;
@@ -385,8 +635,8 @@ function renderHolidayGrid() {
 
 function renderActivityList() {
   const punches = state.me.role === "admin"
-    ? [...state.db.punches]
-    : state.db.punches.filter((item) => item.employeeId === state.me.id);
+    ? activePunches()
+    : activePunches().filter((item) => item.employeeId === state.me.id);
   const recent = punches.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)).slice(0, 8);
   if (!recent.length) {
     dom.activityList.innerHTML = "<p>Nenhum apontamento registrado ainda.</p>";
@@ -395,7 +645,7 @@ function renderActivityList() {
   dom.activityList.innerHTML = recent.map((punch) => `
     <article class="activity-item">
       <div>
-        <strong>${describePunchActivity(punch, state.me.role === "admin")}</strong>
+        <strong>${escapeHtml(describePunchActivity(punch, state.me.role === "admin"))}</strong>
         <p>${formatDateTime(punch.timestamp)}</p>
       </div>
       <span class="tag">${formatPunchSource(punch.source)}</span>
@@ -430,15 +680,15 @@ function renderEmployeeList() {
         <tbody>
           ${employees.map((employee) => `
             <tr>
-              <td><strong>${employee.name}</strong></td>
-              <td>${employee.username}</td>
+              <td><strong>${escapeHtml(employee.name)}</strong></td>
+              <td>${escapeHtml(employee.username)}</td>
               <td>${JOURNEY_TYPES[employee.journeyType] ? JOURNEY_TYPES[employee.journeyType].label : "N/A"}</td>
-              <td>${employee.department || "Não informado"}</td>
-              <td>${employee.workSchedule || "-"}</td>
-              <td>${employee.companies.length ? employee.companies.join(", ") : "Nenhuma"}</td>
-              <td>${getPunchesForDay(employee.id, todayKey()).length} batida(s)</td>
+              <td>${escapeHtml(employee.department || "Não informado")}</td>
+              <td>${escapeHtml(employee.workSchedule || "-")}</td>
+              <td>${employee.companies.length ? escapeHtml(employee.companies.join(", ")) : "Nenhuma"}</td>
+              <td>${getPunchesForDay(employee.id, todayKey()).filter(isRegularPunch).length} batida(s)</td>
               <td class="row-actions">
-                <button class="small-btn" type="button" data-edit-id="${employee.id}">Editar</button>
+                <button class="small-btn" type="button" data-edit-id="${escapeHtml(employee.id)}">Editar</button>
               </td>
             </tr>
           `).join("")}
@@ -451,12 +701,15 @@ function renderEmployeeList() {
 function populateEmployeeSelectors() {
   const employees = getEmployees();
   const options = employees.length
-    ? employees.map((employee) => `<option value="${employee.id}">${employee.name}</option>`).join("")
+    ? employees.map((employee) => `<option value="${escapeHtml(employee.id)}">${escapeHtml(employee.name)}</option>`).join("")
     : '<option value="">Nenhum colaborador cadastrado</option>';
 
-  [dom.manualEmployee, dom.adjustmentEmployee, dom.reportEmployee].forEach((select) => {
+  const previousExtraEmployee = dom.extraEmployee.value;
+  [dom.manualEmployee, dom.extraEmployee, dom.adjustmentEmployee, dom.reportEmployee].forEach((select) => {
+    const previous = select.value;
     select.innerHTML = options;
     select.disabled = employees.length === 0;
+    if (previous && employees.some((employee) => employee.id === previous)) select.value = previous;
   });
 
   const disableForms = employees.length === 0;
@@ -472,13 +725,58 @@ function populateEmployeeSelectors() {
   }
   populateReportCompanySelector(dom.reportEmployee.value, state.reportFilters?.company || "");
   updateManualCompanySelector();
+  updateExtraCompanySelector(previousExtraEmployee === dom.extraEmployee.value ? dom.extraCompany.value : "");
+  renderExtraDayPreview();
+}
+
+function companyOptions(companies, placeholder) {
+  return `<option value="">${escapeHtml(placeholder)}</option>`
+    + companies.map((company) => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join("");
+}
+
+function updateExtraCompanySelector(selected = "") {
+  const employee = findUserById(dom.extraEmployee.value);
+  const companies = employee?.companies || [];
+  dom.extraCompany.innerHTML = companies.length
+    ? companyOptions(companies, "Selecione a empresa")
+    : '<option value="">Nenhuma empresa autorizada</option>';
+  dom.extraCompany.disabled = companies.length === 0;
+  if (selected && companies.includes(selected)) dom.extraCompany.value = selected;
+}
+
+function onExtraContextChange() {
+  updateExtraCompanySelector(dom.extraCompany.value);
+  renderExtraDayPreview();
+}
+
+// Mostra ao admin os períodos já ocupados no dia, para evitar sobreposição.
+function renderExtraDayPreview() {
+  const employee = findUserById(dom.extraEmployee.value);
+  const dateKey = dom.extraPunchForm.elements.date.value;
+  const submit = dom.extraPunchForm.querySelector('button[type="submit"]');
+  if (!employee || !dateKey) {
+    dom.extraDayPreview.innerHTML = "";
+    submit.disabled = true;
+    return;
+  }
+  const punches = getPunchesForDay(employee.id, dateKey);
+  const summary = summarizeDay(employee, dateKey, punches);
+  const closed = isRegularJourneyClosed(punches);
+  const regularText = summary.workSegments.filter((segment) => !segment.isExtra)
+    .map((segment) => `${formatTime(new Date(segment.start))}-${formatTime(new Date(segment.end))}`).join(" / ");
+  submit.disabled = !closed;
+  dom.extraDayPreview.innerHTML = closed
+    ? `<strong>Jornada do dia:</strong> ${escapeHtml(regularText || "-")}`
+      + (summary.extraSegments.length ? `<br><strong>Extras já lançadas:</strong> ${escapeHtml(formatExtraSegmentsText(summary.extraSegments))}` : "")
+    : "<strong>Jornada regular não fechada.</strong> O lançamento de extras exige a saída registrada neste dia.";
+  dom.extraDayPreview.classList.toggle("warning", !closed);
 }
 
 function populateReportCompanySelector(employeeId, selectedCompany = "") {
   const employee = findUserById(employeeId);
   const companies = getReportCompanies(employeeId);
 
-  dom.reportCompany.innerHTML = '<option value="">Geral \u2014 todas as empresas</option>'
+  dom.reportCompany.innerHTML = '<option value="">Geral — todas as empresas</option>'
     + companies.map((company) => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join("");
   dom.reportCompany.value = companies.includes(selectedCompany) ? selectedCompany : "";
   dom.reportCompany.disabled = !employee;
@@ -486,7 +784,7 @@ function populateReportCompanySelector(employeeId, selectedCompany = "") {
 
 function getReportCompanies(employeeId) {
   const employee = findUserById(employeeId);
-  const historicalCompanies = state.db.punches
+  const historicalCompanies = activePunches()
     .filter((punch) => punch.employeeId === employeeId && punch.company)
     .map((punch) => punch.company);
   return Array.from(new Set([...(employee?.companies || []), ...historicalCompanies]))
@@ -497,7 +795,7 @@ function updateManualCompanySelector() {
   const employee = findUserById(dom.manualEmployee.value);
   const companies = employee?.companies || [];
   dom.manualPunchCompany.innerHTML = companies.length
-    ? '<option value="">Selecione a empresa</option>' + companies.map((company) => `<option value="${company}">${company}</option>`).join("")
+    ? companyOptions(companies, "Selecione a empresa")
     : '<option value="">Nenhuma empresa autorizada</option>';
   dom.manualPunchCompany.disabled = companies.length === 0;
 }
@@ -510,19 +808,20 @@ function renderPunchSection() {
   const summary = summarizeDay(state.me, dateKey, punches);
   const isToday = dateKey === todayKey();
   const expectedPunchesList = getExpectedPunches(state.me.journeyType);
-  const nextPunch = expectedPunchesList[punches.length];
+  const regularPunches = punches.filter(isRegularPunch);
+  const nextPunch = getNextExpectedPunch(state.me, punches);
 
   dom.punchDayInput.value = dateKey;
   dom.punchSummary.innerHTML = `
     <div class="metric-grid compact-metric-grid">
-      <article class="metric mini-metric"><span class="metric-label">Data</span><strong>${formatDate(dateKey)}</strong><p>${summary.holidayName || summary.journeyDescription}</p></article>
+      <article class="metric mini-metric"><span class="metric-label">Data</span><strong>${formatDate(dateKey)}</strong><p>${escapeHtml(summary.holidayName || summary.journeyDescription)}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Previsto</span><strong>${formatMinutesClock(summary.expectedMinutes)}</strong><p>${summary.isWorkDay ? "Dia de trabalho" : "Dia de folga"}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Trabalhado</span><strong>${formatMinutesClock(summary.workedMinutes)}</strong><p>Saldo ${formatMinutesSigned(summary.overtimeMinutes - summary.missingMinutes)}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Próxima ação</span><strong>${nextPunch ? nextPunch.label : "Jornada concluída"}</strong><p>${isToday ? "Batidas disponíveis apenas no dia atual" : "Visualização histórica"}</p></article>
     </div>
   `;
 
-  renderPunchCompanySelector(punches, nextPunch, isToday);
+  renderPunchCompanySelector(regularPunches, nextPunch, isToday);
 
   const allowedValues = expectedPunchesList.map(p => p.value);
   dom.punchButtons.forEach((button) => {
@@ -547,8 +846,7 @@ function renderPunchCompanySelector(punches, nextPunch, isToday) {
     return;
   }
 
-  dom.punchCompanySelect.innerHTML = '<option value="">Selecione a empresa</option>'
-    + companies.map((company) => `<option value="${company}">${company}</option>`).join("");
+  dom.punchCompanySelect.innerHTML = companyOptions(companies, "Selecione a empresa");
   dom.punchCompanySelect.value = requiresChoice ? "" : activeCompany;
   dom.punchCompanySelect.disabled = !isToday || !nextPunch || !requiresChoice;
   dom.punchCompanyHint.textContent = requiresChoice
@@ -589,12 +887,13 @@ function renderAdjustmentsFromState() {
 
   dom.adjustmentEmployee.value = state.adjustmentFilters.employeeId;
   dom.adjustmentFilterForm.elements.date.value = state.adjustmentFilters.date;
-  const punches = getPunchesForDay(employee.id, state.adjustmentFilters.date);
+  const punches = getPunchesForDay(employee.id, state.adjustmentFilters.date, { includeReverted: true });
+  const revertedCount = punches.filter((punch) => !isActivePunch(punch)).length;
   dom.adjustmentSummary.innerHTML = `
     <article class="metric">
-      <span class="metric-label">${employee.name}</span>
+      <span class="metric-label">${escapeHtml(employee.name)}</span>
       <strong>${formatDate(state.adjustmentFilters.date)}</strong>
-      <p>${punches.length} apontamento(s) encontrado(s)</p>
+      <p>${punches.length - revertedCount} apontamento(s) ativo(s)${revertedCount ? ` • ${revertedCount} revertido(s), mantido(s) para auditoria` : ""}</p>
     </article>
   `;
   renderPunchTable(dom.adjustmentList, punches, true);
@@ -637,7 +936,7 @@ function renderReportFromState() {
     </div>
     <div class="hint-box top-gap">
       <strong>Tolerância legal aplicada</strong>
-      <p>Art. 58, §1º da CLT: variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos (limite de ${CLT_TOLERANCE_PER_PUNCH_MINUTES} min por marcação) foram desconsideradas em ${state.report.toleranceDays} dia(s) do período.</p>
+      <p>Art. 58, §1º da CLT: variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos (limite de ${CLT_TOLERANCE_PER_PUNCH_MINUTES} min por marcação) foram desconsideradas em ${state.report.toleranceDays} dia(s) do período. A tolerância incide só sobre a jornada regular; extras lançadas pelo administrador (${formatMinutesClock(state.report.totalExtraLaunchedMinutes)} no período) são computadas integralmente.</p>
     </div>
     <div class="toolbar start top-gap">
       <button id="downloadReportButton" class="primary-btn" type="button">Baixar CSV</button>
@@ -661,6 +960,7 @@ function renderReportFromState() {
             <th>Saída almoço</th>
             <th>Retorno almoço</th>
             <th>Saída</th>
+            <th>Extras lançadas</th>
             <th>Previsto</th>
             <th>Trabalhado</th>
             <th>Extras Útil</th>
@@ -671,14 +971,15 @@ function renderReportFromState() {
         <tbody>
           ${state.report.days.map((day) => `
             <tr class="day-status-${day.status}">
-              <td>${formatDate(day.date)}${day.toleranceApplied ? ' <span class="tolerance-mark" title="Tolerância Art. 58, §1º CLT aplicada (variação ≤ 10 min desconsiderada)">§</span>' : ""}</td>
+              <td>${formatDate(day.date)}${day.toleranceApplied ? ' <span class="tolerance-mark" title="Tolerância Art. 58, §1º CLT aplicada sobre a jornada regular (variação ≤ 10 min desconsiderada)">§</span>' : ""}</td>
               <td>${day.weekDay}</td>
               <td><span class="tag">${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</span></td>
-              <td>${day.company || "-"}</td>
+              <td>${escapeHtml(day.company || "-")}</td>
               <td>${day.times.clock_in || "-"}</td>
               <td>${day.times.lunch_out || "-"}</td>
               <td>${day.times.lunch_in || "-"}</td>
               <td>${day.times.clock_out || "-"}</td>
+              <td>${escapeHtml(formatExtraSegmentsText(day.extraSegments) || "-")}</td>
               <td>${formatMinutesClock(day.expectedMinutes)}</td>
               <td>${formatMinutesClock(day.workedMinutes)}</td>
               <td>${formatMinutesClock(day.overtimeWeekdayMinutes)}</td>
@@ -690,6 +991,7 @@ function renderReportFromState() {
         <tfoot>
           <tr class="report-totals">
             <td colspan="8"><strong>TOTAIS DO PERÍODO</strong></td>
+            <td><strong>${formatMinutesClock(state.report.totalExtraLaunchedMinutes)}</strong></td>
             <td><strong>${formatMinutesClock(state.report.expectedMinutes)}</strong></td>
             <td><strong>${formatMinutesClock(state.report.totalWorkedMinutes)}</strong></td>
             <td><strong>${formatMinutesClock(state.report.totalOvertimeWeekdayMinutes)}</strong></td>
@@ -697,7 +999,7 @@ function renderReportFromState() {
             <td><strong>${formatMinutesClock(state.report.totalMissingMinutes)}</strong></td>
           </tr>
           <tr class="report-totals">
-            <td colspan="8"><strong>SALDO LÍQUIDO (BANCO DE HORAS)</strong></td>
+            <td colspan="9"><strong>SALDO LÍQUIDO (BANCO DE HORAS)</strong></td>
             <td colspan="5"><strong>${formatMinutesSigned(state.report.netBalanceMinutes)} — ${describeNetBalance(state.report.netBalanceMinutes).label}</strong></td>
           </tr>
         </tfoot>
@@ -778,20 +1080,27 @@ function renderPunchTable(container, punches, allowDelete) {
           </tr>
         </thead>
         <tbody>
-          ${punches.map((punch) => `
-            <tr>
-              <td>${PUNCH_LABELS[punch.punchType] || punch.punchType}</td>
-              <td>${punch.company || "-"}</td>
+          ${punches.map((punch) => {
+            const reverted = !isActivePunch(punch);
+            const revertInfo = reverted
+              ? `<span class="muted-inline">Revertido em ${escapeHtml(formatDateTime(punch.revertedAt))} por ${escapeHtml(describeUser(punch.revertedBy))}. Motivo: ${escapeHtml(punch.revertReason || "-")}</span>`
+              : "";
+            return `
+            <tr class="${reverted ? "punch-reverted" : ""}">
+              <td>${escapeHtml(PUNCH_LABELS[punch.punchType] || punch.punchType)}${isExtraPunch(punch) ? ' <span class="tag tag-extra">Hora extra</span>' : ""}</td>
+              <td>${escapeHtml(punch.company || "-")}</td>
               <td>
                 <div class="time-note">
-                  <strong>${formatDateTime(punch.timestamp)}</strong>
-                  ${punch.notes ? `<span>${punch.notes}</span>` : '<span class="muted-inline">Sem observação.</span>'}
+                  <strong>${escapeHtml(formatDateTime(punch.timestamp))}</strong>
+                  ${punch.notes ? `<span>${escapeHtml(punch.notes)}</span>` : '<span class="muted-inline">Sem observação.</span>'}
+                  ${revertInfo}
                 </div>
               </td>
               <td>${formatPunchSource(punch.source)}</td>
-              ${allowDelete ? `<td><button class="small-btn small-danger" type="button" data-delete-punch="${punch.id}">Reverter</button></td>` : ""}
+              ${allowDelete ? `<td>${reverted ? '<span class="tag">Revertido</span>' : `<button class="small-btn small-danger" type="button" data-delete-punch="${escapeHtml(punch.id)}">${isExtraPunch(punch) ? "Reverter período" : "Reverter"}</button>`}</td>` : ""}
             </tr>
-          `).join("")}
+          `;
+          }).join("")}
         </tbody>
       </table>
     </div>
@@ -858,9 +1167,11 @@ async function onSaveEmployee(event) {
     ensureUniqueUsername(username, employeeId || null);
 
     let userToSave = null;
+    let successMessage = "";
     if (employeeId) {
       const employee = findUserById(employeeId);
       if (!employee || employee.role !== "employee") throw new Error("Colaborador não encontrado.");
+      if (password && password.length < 6) throw new Error("A senha deve ter pelo menos 6 caracteres.");
 
       employee.name = name;
       employee.username = username;
@@ -870,14 +1181,9 @@ async function onSaveEmployee(event) {
       employee.workSchedule = workSchedule;
       employee.expectedHoursWeekly = expectedHoursWeekly;
       employee.updatedAt = nowIso();
-
-      if (password) {
-        if (password.length < 6) throw new Error("A senha deve ter pelo menos 6 caracteres.");
-        employee.password = password;
-      }
+      if (password) employee.password = password;
       userToSave = employee;
-
-      toast("Colaborador atualizado.");
+      successMessage = "Colaborador atualizado.";
     } else {
       if (password.length < 6) throw new Error("Informe uma senha inicial com pelo menos 6 caracteres.");
       const newUser = {
@@ -897,11 +1203,11 @@ async function onSaveEmployee(event) {
       };
       state.db.users.push(newUser);
       userToSave = newUser;
-      toast("Colaborador cadastrado.");
+      successMessage = "Colaborador cadastrado.";
     }
 
-    await apiUpsertUsers([userToSave]);
-    persistDatabase();
+    const synced = await persistRecords("users", [userToSave]);
+    toast(withSyncNote(successMessage, synced));
     resetEmployeeForm();
     refreshUi();
     showSection("employeesSection");
@@ -970,7 +1276,7 @@ async function onManualPunch(event) {
 
     if (!employee.companies.includes(company)) throw new Error("Selecione uma empresa autorizada para o colaborador.");
 
-    await addPunch(
+    const synced = await addPunch(
       {
         employeeId,
         punchType,
@@ -984,10 +1290,40 @@ async function onManualPunch(event) {
     dom.manualPunchForm.elements.time.value = "";
     dom.manualPunchForm.elements.company.value = "";
     refreshUi();
-    toast("Apontamento manual inserido.");
+    toast(withSyncNote("Apontamento manual inserido.", synced));
   } catch (error) {
     toast(error.message);
   }
+}
+
+async function onExtraPunch(event) {
+  event.preventDefault();
+  const submit = dom.extraPunchForm.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  try {
+    const formData = new FormData(dom.extraPunchForm);
+    const synced = await addExtraPeriod({
+      employeeId: String(formData.get("employeeId") || ""),
+      date: String(formData.get("date") || ""),
+      startTime: String(formData.get("startTime") || ""),
+      endTime: String(formData.get("endTime") || ""),
+      company: String(formData.get("company") || "").trim(),
+      notes: String(formData.get("notes") || "").trim(),
+    });
+    dom.extraPunchForm.elements.startTime.value = "";
+    dom.extraPunchForm.elements.endTime.value = "";
+    dom.extraPunchForm.elements.notes.value = "";
+    refreshUi();
+    toast(withSyncNote("Período de hora extra lançado.", synced));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    renderExtraDayPreview();
+  }
+}
+
+function withSyncNote(message, synced) {
+  return synced ? message : `${message} Sem confirmação da nuvem: salvo neste navegador e será sincronizado automaticamente.`;
 }
 
 function onLoadAdjustments(event) {
@@ -1003,20 +1339,22 @@ function onLoadAdjustments(event) {
 async function onAdjustmentClick(event) {
   const button = event.target.closest("[data-delete-punch]");
   if (!button) return;
-  if (!window.confirm("Deseja realmente reverter este apontamento?")) return;
-
-  const before = state.db.punches.length;
-  state.db.punches = state.db.punches.filter((item) => item.id !== button.dataset.deletePunch);
-
-  if (before === state.db.punches.length) {
-    toast("Apontamento não encontrado.");
+  const punch = state.db.punches.find((item) => item.id === button.dataset.deletePunch);
+  if (!punch || !isActivePunch(punch)) {
+    toast("Apontamento não encontrado ou já revertido.");
     return;
   }
+  const scope = isExtraPunch(punch) ? "o período de hora extra inteiro (início e fim)" : "este apontamento";
+  const reason = window.prompt(`Informe o motivo para reverter ${scope}. O registro original é mantido para auditoria.`);
+  if (reason === null) return;
 
-  await apiDeletePunch(button.dataset.deletePunch);
-  persistDatabase();
-  refreshUi();
-  toast("Apontamento revertido.");
+  try {
+    const result = await revertPunch(punch.id, reason, state.me.id);
+    refreshUi();
+    toast(withSyncNote(result.count > 1 ? "Período de hora extra revertido." : "Apontamento revertido.", result.synced));
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 function onPunchDaySubmit(event) {
@@ -1039,7 +1377,7 @@ async function onSelfPunch(type) {
 
   try {
     const notes = String(dom.punchObservationInput.value || "").trim();
-    const punchesToday = getPunchesForDay(state.me.id, todayKey());
+    const punchesToday = getPunchesForDay(state.me.id, todayKey()).filter(isRegularPunch);
     const requiresChoice = ["clock_in", "lunch_in"].includes(type);
     const company = requiresChoice
       ? String(dom.punchCompanySelect.value || "").trim()
@@ -1048,7 +1386,7 @@ async function onSelfPunch(type) {
     if (!state.me.companies.length) throw new Error("Nenhuma empresa foi cadastrada para o seu usuário. Procure o administrador.");
     if (!company || !state.me.companies.includes(company)) throw new Error("Selecione uma empresa autorizada antes de registrar o ponto.");
 
-    await addPunch(
+    const synced = await addPunch(
       {
         employeeId: state.me.id,
         punchType: type,
@@ -1063,7 +1401,7 @@ async function onSelfPunch(type) {
     dom.punchObservationInput.value = "";
     refreshUi();
     showSection("punchSection");
-    toast("Ponto registrado.");
+    toast(withSyncNote("Ponto registrado.", synced));
   } catch (error) {
     toast(error.message);
   }
@@ -1086,12 +1424,11 @@ async function onUpdateCredentials(event) {
     state.me.username = username;
     state.me.password = newPassword;
     state.me.updatedAt = nowIso();
-    await apiUpsertUsers([state.me]);
-    persistDatabase();
+    const synced = await persistRecords("users", [state.me]);
     refreshUi();
     dom.profileForm.elements.currentPassword.value = "";
     dom.profileForm.elements.newPassword.value = "";
-    toast("Credenciais atualizadas.");
+    toast(withSyncNote("Credenciais atualizadas.", synced));
   } catch (error) {
     toast(error.message);
   }
@@ -1140,16 +1477,21 @@ function importBackup(event) {
   reader.onload = async () => { // CORREÇÃO: Adicionado async para permitir await
     try {
       const parsed = JSON.parse(String(reader.result || "{}"));
-      state.db = normalizeDatabase(parsed);
-      await seedInitialData();
-      await apiUpsertUsers(state.db.users);
-      await apiUpsertPunches(state.db.punches);
+      const imported = normalizeDatabase(parsed);
+      if (!imported.users.some((user) => user.role === "admin" && user.isActive)) {
+        throw new Error("O backup não contém um administrador ativo.");
+      }
+      state.db = imported;
+      enqueueWrites("users", state.db.users);
+      enqueueWrites("punches", state.db.punches);
       persistDatabase();
+      const synced = await flushOutbox();
       restoreSession();
       refreshUi();
-      toast("Backup importado com sucesso.");
-    } catch {
-      toast("Não foi possível importar o backup.");
+      toast(withSyncNote("Backup importado com sucesso.", synced));
+    } catch (error) {
+      logEvent("error", "backup_import_failed", { message: error.message });
+      toast(`Não foi possível importar o backup. ${error.message || ""}`.trim());
     } finally {
       event.target.value = "";
     }
@@ -1185,9 +1527,10 @@ function downloadReportCsv() {
     ["Total de Horas em Déficit (atrasos, faltas e saídas antecipadas)", formatMinutesClock(state.report.totalMissingMinutes)],
     ["Saldo Líquido (Banco de Horas) = Extras - Déficit", `${formatMinutesSigned(state.report.netBalanceMinutes)} (${netInfo.label})`],
     [],
-    [`Tolerância Art. 58, §1º da CLT aplicada em ${state.report.toleranceDays} dia(s): variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos não computadas como extra nem déficit.`],
+    [`Tolerância Art. 58, §1º da CLT aplicada em ${state.report.toleranceDays} dia(s): variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos na jornada regular não computadas como extra nem déficit.`],
+    [`Extras lançadas pelo administrador no período: ${formatMinutesClock(state.report.totalExtraLaunchedMinutes)} (computadas integralmente, sem tolerância).`],
     [],
-    ["Data", "Dia", "Tipo", "Empresa", "Entrada", "Saída almoço", "Retorno almoço", "Saída", "Previsto", "Trabalhado", "Extras Dia Útil", "Extras Dom/Feriado", "Déficit", "Tolerância CLT"],
+    ["Data", "Dia", "Tipo", "Empresa", "Entrada", "Saída almoço", "Retorno almoço", "Saída", "Extras lançadas", "Previsto", "Trabalhado", "Extras Dia Útil", "Extras Dom/Feriado", "Déficit", "Tolerância CLT"],
     ...state.report.days.map((day) => [
       formatDate(day.date),
       day.weekDay,
@@ -1197,6 +1540,7 @@ function downloadReportCsv() {
       day.times.lunch_out || "-",
       day.times.lunch_in || "-",
       day.times.clock_out || "-",
+      formatExtraSegmentsText(day.extraSegments) || "-",
       formatMinutesClock(day.expectedMinutes),
       formatMinutesClock(day.workedMinutes),
       formatMinutesClock(day.overtimeWeekdayMinutes),
@@ -1205,6 +1549,7 @@ function downloadReportCsv() {
       day.toleranceApplied ? "Sim" : "-",
     ]),
     ["TOTAIS", "", "", "", "", "", "", "",
+      formatMinutesClock(state.report.totalExtraLaunchedMinutes),
       formatMinutesClock(state.report.expectedMinutes),
       formatMinutesClock(state.report.totalWorkedMinutes),
       formatMinutesClock(state.report.totalOvertimeWeekdayMinutes),
@@ -1214,7 +1559,7 @@ function downloadReportCsv() {
     ],
   ];
 
-  const csv = `\uFEFF${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  const csv = `﻿${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(state.report.employee.name)}-${state.report.startDate}-${state.report.endDate}.csv`;
   downloadBlob(blob, fileName);
@@ -1244,7 +1589,7 @@ function downloadCompanyReportCsv() {
     ]),
     ["TOTAL", "", "", report.companyFilter, "", formatMinutesClock(report.totalCompanyWorkedMinutes)],
   ];
-  const csv = `\uFEFF${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  const csv = `﻿${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(report.employee.name)}-${slugify(report.companyFilter)}-${report.startDate}-${report.endDate}.csv`;
   downloadBlob(blob, fileName);
@@ -1279,6 +1624,7 @@ function buildReport(employee, startDate, endDate, companyFilter = "") {
     totalOvertimeSundayHolidayMinutes,
     totalMissingMinutes,
     totalCompanyWorkedMinutes: days.reduce((total, day) => total + day.companyWorkedMinutes, 0),
+    totalExtraLaunchedMinutes: days.reduce((total, day) => total + day.extraMinutes, 0),
     // Saldo Líquido (Banco de Horas): Extras - Déficit. Positivo = credor.
     netBalanceMinutes: totalOvertimeMinutes - totalMissingMinutes,
     toleranceDays: days.filter((day) => day.toleranceApplied).length,
@@ -1296,38 +1642,47 @@ function summarizeDay(employee, dateKey, punches) {
   const journey = JOURNEY_TYPES[employee.journeyType];
   const expectedMinutes = holiday ? 0 : baseExpectedMinutes;
 
-  const sortedPunches = [...punches].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
-  const companies = Array.from(new Set(sortedPunches.map((punch) => punch.company).filter(Boolean)));
+  const sortedPunches = punches.filter(isActivePunch).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const regularPunches = sortedPunches.filter(isRegularPunch);
   const byType = {};
-  sortedPunches.forEach((punch) => {
+  regularPunches.forEach((punch) => {
     byType[punch.punchType] = punch;
   });
 
-  let workedMinutes = 0;
+  let regularWorkedMinutes = 0;
   if (byType.clock_in && byType.clock_out) {
-    workedMinutes = diffMinutes(new Date(byType.clock_in.timestamp), new Date(byType.clock_out.timestamp));
+    regularWorkedMinutes = diffMinutes(new Date(byType.clock_in.timestamp), new Date(byType.clock_out.timestamp));
     if (byType.lunch_out && byType.lunch_in) {
-      workedMinutes -= diffMinutes(new Date(byType.lunch_out.timestamp), new Date(byType.lunch_in.timestamp));
+      regularWorkedMinutes -= diffMinutes(new Date(byType.lunch_out.timestamp), new Date(byType.lunch_in.timestamp));
     }
-    workedMinutes = Math.max(0, workedMinutes);
+    regularWorkedMinutes = Math.max(0, regularWorkedMinutes);
   }
-  const workSegments = buildWorkSegments(byType, employee.journeyType);
+  const extraSegments = buildExtraSegments(sortedPunches);
+  const extraMinutes = extraSegments.reduce((total, segment) => total + segment.minutes, 0);
+  const workedMinutes = regularWorkedMinutes + extraMinutes;
+  const workSegments = [...buildWorkSegments(byType, employee.journeyType), ...extraSegments]
+    .sort((a, b) => new Date(a.start) - new Date(b.start));
+  const companies = Array.from(new Set(sortedPunches.map((punch) => punch.company).filter(Boolean)));
 
   const isSunday = dayOfWeek === 0;
   const isFuture = dateKey > todayKey();
 
-  // Saldo bruto do dia (trabalhado - previsto).
+  // Saldo bruto do dia (trabalhado total - previsto).
   const rawBalanceMinutes = workedMinutes - expectedMinutes;
 
   // Tolerância legal (Art. 58, §1º da CLT): variação diária de até 10 minutos
-  // não gera hora extra nem déficit. Acima do limite, computa-se a totalidade
-  // da variação (Súmula 366 do TST).
+  // na jornada REGULAR não gera hora extra nem déficit. Acima do limite,
+  // computa-se a totalidade da variação (Súmula 366 do TST).
+  // Extras lançadas pelo administrador são períodos deliberados, não variação
+  // de marcação: entram integralmente no saldo, sem tolerância.
+  const rawRegularBalanceMinutes = regularWorkedMinutes - expectedMinutes;
   let toleranceApplied = false;
-  let effectiveBalanceMinutes = rawBalanceMinutes;
-  if (isWorkDay && workedMinutes > 0 && rawBalanceMinutes !== 0 && Math.abs(rawBalanceMinutes) <= CLT_TOLERANCE_DAILY_MINUTES) {
-    effectiveBalanceMinutes = 0;
+  let effectiveRegularBalanceMinutes = rawRegularBalanceMinutes;
+  if (isWorkDay && regularWorkedMinutes > 0 && rawRegularBalanceMinutes !== 0 && Math.abs(rawRegularBalanceMinutes) <= CLT_TOLERANCE_DAILY_MINUTES) {
+    effectiveRegularBalanceMinutes = 0;
     toleranceApplied = true;
   }
+  const effectiveBalanceMinutes = effectiveRegularBalanceMinutes + extraMinutes;
 
   // Classificação das horas excedentes — apenas volume de tempo (HH:MM).
   // O enquadramento percentual/financeiro é da contabilidade, conforme CCT:
@@ -1353,7 +1708,7 @@ function summarizeDay(employee, dateKey, punches) {
 
   const overtimeMinutes = overtimeWeekdayMinutes + overtimeSundayHolidayMinutes;
   const times = {};
-  sortedPunches.forEach((punch) => {
+  regularPunches.forEach((punch) => {
     times[punch.punchType] = formatTime(new Date(punch.timestamp));
   });
 
@@ -1373,6 +1728,9 @@ function summarizeDay(employee, dateKey, punches) {
     journeyDescription: journey ? (employee.workSchedule ? `${journey.label} (${employee.workSchedule})` : journey.label) : "Jornada não definida",
     expectedMinutes,
     workedMinutes,
+    regularWorkedMinutes,
+    extraMinutes,
+    extraSegments,
     status,
     rawBalanceMinutes,
     balanceMinutes: effectiveBalanceMinutes,
@@ -1412,20 +1770,53 @@ function addWorkSegment(segments, startPunch, endPunch) {
     start: startPunch.timestamp,
     end: endPunch.timestamp,
     minutes,
+    isExtra: false,
     companyMismatch: Boolean(startPunch.company && endPunch.company && startPunch.company !== endPunch.company),
   });
 }
 
+// Pareia extra_in/extra_out pelo pairId. Pares incompletos são ignorados no
+// cálculo (não há como inferir a duração) e registrados em log.
+function buildExtraSegments(dayPunches) {
+  const pairs = new Map();
+  dayPunches.filter((punch) => isActivePunch(punch) && isExtraPunch(punch)).forEach((punch) => {
+    const key = punch.pairId || `orphan-${punch.id}`;
+    if (!pairs.has(key)) pairs.set(key, {});
+    pairs.get(key)[punch.punchType] = punch;
+  });
+  const segments = [];
+  pairs.forEach((pair, pairId) => {
+    if (!pair.extra_in || !pair.extra_out) {
+      logEvent("warn", "extra_pair_incomplete", { pairId });
+      return;
+    }
+    const minutes = diffMinutes(new Date(pair.extra_in.timestamp), new Date(pair.extra_out.timestamp));
+    if (minutes <= 0) return;
+    segments.push({
+      company: pair.extra_in.company || pair.extra_out.company || "",
+      start: pair.extra_in.timestamp,
+      end: pair.extra_out.timestamp,
+      minutes,
+      isExtra: true,
+      pairId,
+      notes: pair.extra_in.notes || "",
+      companyMismatch: false,
+    });
+  });
+  return segments.sort((a, b) => new Date(a.start) - new Date(b.start));
+}
+
 async function addPunch(payload, options = { enforceSequence: false }) {
   const employee = findUserById(payload.employeeId);
-  if (!payload.company || !employee?.companies.includes(payload.company)) {
+  if (!employee) throw new Error("Usuário não encontrado.");
+  if (!payload.company || !employee.companies.includes(payload.company)) {
     throw new Error("Empresa ausente ou não autorizada para o colaborador.");
   }
-  if (!employee) throw new Error("Usuário não encontrado.");
-  if (!PUNCH_LABELS[payload.punchType]) throw new Error("Tipo de batida inválido.");
+  if (!REGULAR_PUNCH_VALUES.has(payload.punchType)) throw new Error("Tipo de batida inválido.");
 
   const dateKey = toDateKeyLocal(new Date(payload.timestamp));
-  const punches = getPunchesForDay(payload.employeeId, dateKey);
+  await refreshDayFromCloud(payload.employeeId, dateKey);
+  const punches = getPunchesForDay(payload.employeeId, dateKey).filter(isRegularPunch);
   const expectedPunchesList = getExpectedPunches(employee.journeyType);
 
   if (punches.length >= expectedPunchesList.length) {
@@ -1443,7 +1834,13 @@ async function addPunch(payload, options = { enforceSequence: false }) {
     }
   }
 
-  const newPunch = {
+  const newPunch = buildPunchRecord(payload);
+  state.db.punches.push(newPunch);
+  return persistRecords("punches", [newPunch]);
+}
+
+function buildPunchRecord(payload) {
+  return {
     id: makeId(),
     employeeId: payload.employeeId,
     punchType: payload.punchType,
@@ -1452,11 +1849,81 @@ async function addPunch(payload, options = { enforceSequence: false }) {
     source: payload.source || "self",
     notes: payload.notes || "",
     createdAt: nowIso(),
+    pairId: payload.pairId || null,
+    revertedAt: null,
+    revertedBy: null,
+    revertReason: null,
   };
-  state.db.punches.push(newPunch);
+}
 
-  await apiUpsertPunches([newPunch]);
-  persistDatabase();
+function isRegularJourneyClosed(dayPunches) {
+  return dayPunches.some((punch) => isActivePunch(punch) && punch.punchType === "clock_out");
+}
+
+// Valida um período de hora extra sem alterar o estado. Retorna os instantes ISO.
+function validateExtraPeriod({ employeeId, date, startTime, endTime, company, notes }, now = new Date()) {
+  const employee = findUserById(employeeId);
+  if (!employee || employee.role !== "employee") throw new Error("Colaborador não encontrado.");
+  if (!date || !startTime || !endTime) throw new Error("Informe data, horário de início e horário de fim das extras.");
+  if (!company || !employee.companies.includes(company)) throw new Error("Selecione uma empresa autorizada para o colaborador.");
+  if (!notes) throw new Error("Informe a justificativa do lançamento de horas extras.");
+
+  const startIso = localDateTimeToIso(date, startTime);
+  const endIso = localDateTimeToIso(date, endTime);
+  const start = new Date(startIso);
+  const end = new Date(endIso);
+  if (!(end > start)) throw new Error("O horário de fim deve ser posterior ao de início, no mesmo dia. Períodos que cruzam a meia-noite devem ser lançados em dois dias.");
+  if (end > now) throw new Error("Não é possível lançar horas extras em horário futuro.");
+
+  const dayPunches = getPunchesForDay(employeeId, date);
+  if (!isRegularJourneyClosed(dayPunches)) {
+    throw new Error("A jornada regular deste dia ainda não foi fechada (saída não registrada). Lance as batidas regulares antes das extras.");
+  }
+
+  const occupied = summarizeDay(employee, date, dayPunches).workSegments;
+  const conflict = occupied.find((segment) => start < new Date(segment.end) && end > new Date(segment.start));
+  if (conflict) {
+    const label = conflict.isExtra ? "outra hora extra já lançada" : "a jornada regular";
+    throw new Error(`O período sobrepõe ${label} (${formatTime(new Date(conflict.start))}-${formatTime(new Date(conflict.end))}).`);
+  }
+  return { employee, startIso, endIso };
+}
+
+async function addExtraPeriod(input) {
+  if (state.me && state.me.role !== "admin") throw new Error("Somente o administrador pode lançar horas extras.");
+  await refreshDayFromCloud(input.employeeId, input.date);
+  const { startIso, endIso } = validateExtraPeriod(input);
+  const pairId = makeId();
+  const base = { employeeId: input.employeeId, company: input.company, source: "admin", notes: input.notes, pairId };
+  const records = [
+    buildPunchRecord({ ...base, punchType: "extra_in", timestamp: startIso }),
+    buildPunchRecord({ ...base, punchType: "extra_out", timestamp: endIso }),
+  ];
+  state.db.punches.push(...records);
+  logEvent("info", "extra_period_added", { employeeId: input.employeeId, date: input.date, pairId, minutes: diffMinutes(new Date(startIso), new Date(endIso)) });
+  return persistRecords("punches", records);
+}
+
+// Reversão com trilha de auditoria (Portaria MTP 671/2021): o registro original
+// é preservado e marcado como revertido. Extras revertem o par inteiro.
+async function revertPunch(punchId, reason, actorId) {
+  const cleanReason = String(reason || "").trim();
+  if (!cleanReason) throw new Error("Informe o motivo da reversão.");
+  const punch = state.db.punches.find((item) => item.id === punchId);
+  if (!punch || !isActivePunch(punch)) throw new Error("Apontamento não encontrado ou já revertido.");
+
+  const targets = isExtraPunch(punch) && punch.pairId
+    ? state.db.punches.filter((item) => item.pairId === punch.pairId && isActivePunch(item))
+    : [punch];
+  const revertedAt = nowIso();
+  targets.forEach((item) => {
+    item.revertedAt = revertedAt;
+    item.revertedBy = actorId || null;
+    item.revertReason = cleanReason;
+  });
+  logEvent("info", "punch_reverted", { punchIds: targets.map((item) => item.id), actorId });
+  const synced = await persistRecords("punches", targets);
+  return { count: targets.length, synced };
 }
 
 function getEmployees() {
@@ -1465,14 +1932,15 @@ function getEmployees() {
     .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
 }
 
-function getPunchesForDay(employeeId, dateKey) {
+function getPunchesForDay(employeeId, dateKey, { includeReverted = false } = {}) {
   return state.db.punches
-    .filter((punch) => punch.employeeId === employeeId && toDateKeyLocal(new Date(punch.timestamp)) === dateKey)
+    .filter((punch) => (includeReverted || isActivePunch(punch))
+      && punch.employeeId === employeeId && toDateKeyLocal(new Date(punch.timestamp)) === dateKey)
     .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 }
 
 function getPunchesForRange(employeeId, startDate, endDate) {
-  return state.db.punches
+  return activePunches()
     .filter((punch) => {
       const dateKey = toDateKeyLocal(new Date(punch.timestamp));
       return punch.employeeId === employeeId && dateKey >= startDate && dateKey <= endDate;
@@ -1508,6 +1976,13 @@ async function seedInitialData() {
   if (state.db.users.length > 0 || state.db.punches.length > 0) {
     return; // O banco de dados já tem dados, não faz nada.
   }
+  // Só cria o admin inicial se a nuvem respondeu e confirmou que está vazia.
+  // Sem essa trava, uma falha de rede com cache vazio criaria um admin duplicado.
+  if (state.cloudStatus !== "online") {
+    logEvent("warn", "seed_skipped_offline");
+    toast("Sem conexão com o banco de dados. Verifique a internet e recarregue a página.");
+    return;
+  }
 
   const now = new Date();
   const adminId = makeId();
@@ -1524,12 +1999,9 @@ async function seedInitialData() {
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
   };
-  state.db.users = [adminUser];
-
+  state.db.users = [normalizeUser(adminUser)];
   state.db.punches = [];
-
-  await apiUpsertUsers([adminUser]);
-  persistDatabase();
+  await persistRecords("users", state.db.users);
 }
 
 function restoreSession() {
@@ -1549,7 +2021,11 @@ function syncSessionUser() {
 }
 
 function renderStorageBadge() {
-  dom.storageBadge.textContent = `${state.db.users.length} usuário(s) • ${state.db.punches.length} registro(s)`;
+  if (!dom.storageBadge) return;
+  const pending = pendingCount();
+  const cloud = state.cloudStatus === "online" ? "nuvem conectada" : state.cloudStatus === "offline" ? "nuvem indisponível" : "verificando nuvem";
+  dom.storageBadge.textContent = `${state.db.users.length} usuário(s) • ${activePunches().length} registro(s) • ${cloud}${pending ? ` • ${pending} pendente(s) de sincronização` : ""}`;
+  dom.storageBadge.title = outbox.lastError ? `Última falha de sincronização: ${outbox.lastError}` : "";
 }
 
 function updateClock() {
@@ -1560,23 +2036,31 @@ function updateClock() {
 }
 
 async function loadDatabase() {
+  const correlationId = makeId();
+  const startedAt = Date.now();
   try {
-    const [usersRes, punchesRes] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/users?select=*`, { headers: supabaseHeaders }),
-      fetch(`${SUPABASE_URL}/rest/v1/punches?select=*`, { headers: supabaseHeaders })
+    // Duas leituras independentes em paralelo; cada uma pagina internamente.
+    const [users, punches] = await Promise.all([
+      apiFetchAll("users", { order: "id.asc", correlationId }),
+      apiFetchAll("punches", { order: "timestamp.asc,id.asc", correlationId }),
     ]);
-    if (!usersRes.ok || !punchesRes.ok) {
-      throw new Error(`Falha na conexão: ${usersRes.status} ${usersRes.statusText}`);
-    }
-    
-    const users = await usersRes.json();
-    const punches = await punchesRes.json();
-    return normalizeDatabase({ users, punches });
+    state.cloudStatus = "online";
+    logEvent("info", "database_loaded", { correlationId, users: users.length, punches: punches.length, elapsedMs: Date.now() - startedAt });
+    const database = mergePendingInto(normalizeDatabase({ users, punches }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(database));
+    return database;
   } catch (error) {
-    console.error("Falha na nuvem, lendo cache local:", error);
-    toast(`Falha na conexão: ${error.message}`);
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? normalizeDatabase(JSON.parse(raw)) : createEmptyDatabase();
+    state.cloudStatus = "offline";
+    logEvent("error", "database_load_failed", { correlationId, message: error.message, elapsedMs: Date.now() - startedAt });
+    toast("Nuvem indisponível. Exibindo a última cópia salva neste navegador; novas batidas serão sincronizadas depois.");
+    let cached = null;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      cached = raw ? normalizeDatabase(JSON.parse(raw)) : null;
+    } catch (parseError) {
+      logEvent("error", "local_cache_corrupted", { message: parseError.message });
+    }
+    return mergePendingInto(cached || createEmptyDatabase());
   }
 }
 
@@ -1629,6 +2113,10 @@ function normalizePunch(punch) {
     source: String(punch.source || "self"),
     notes: String(punch.notes || ""),
     createdAt: String(punch.createdAt || punch.created_at || nowIso()),
+    pairId: punch.pairId ? String(punch.pairId) : null,
+    revertedAt: punch.revertedAt ? String(punch.revertedAt) : null,
+    revertedBy: punch.revertedBy ? String(punch.revertedBy) : null,
+    revertReason: punch.revertReason ? String(punch.revertReason) : null,
   };
 }
 
@@ -1811,11 +2299,12 @@ function printReport() {
       <td>${formatDate(day.date)}${day.toleranceApplied ? " §" : ""}</td>
       <td>${day.weekDay}</td>
       <td>${day.holidayName || (day.isWorkDay ? "Trabalho" : "Folga")}</td>
-      <td>${day.company || "-"}</td>
+      <td>${escapeHtml(day.company || "-")}</td>
       <td>${day.times.clock_in || "-"}</td>
       <td>${day.times.lunch_out || "-"}</td>
       <td>${day.times.lunch_in || "-"}</td>
       <td>${day.times.clock_out || "-"}</td>
+      <td>${escapeHtml(formatExtraSegmentsText(day.extraSegments) || "-")}</td>
       <td>${formatMinutesClock(day.expectedMinutes)}</td>
       <td>${formatMinutesClock(day.workedMinutes)}</td>
       <td>${formatMinutesClock(day.overtimeWeekdayMinutes)}</td>
@@ -1828,7 +2317,7 @@ function printReport() {
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Espelho de Ponto - ${report.employee.name}</title>
+<title>Espelho de Ponto - ${escapeHtml(report.employee.name)}</title>
 <style>
   * { box-sizing: border-box; }
   body { font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #111; margin: 24px; }
@@ -1858,9 +2347,9 @@ function printReport() {
   <h2>Fechamento de período para conferência e contabilidade — apuração exclusivamente em carga horária (HH:MM)</h2>
 
   <div class="header-grid">
-    <span><strong>Colaborador:</strong> ${report.employee.name}</span>
-    <span><strong>Setor:</strong> ${report.employee.department || "Não informado"}</span>
-    <span><strong>Jornada:</strong> ${journeyLabel}${report.employee.workSchedule ? ` (${report.employee.workSchedule})` : ""}</span>
+    <span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span>
+    <span><strong>Setor:</strong> ${escapeHtml(report.employee.department || "Não informado")}</span>
+    <span><strong>Jornada:</strong> ${journeyLabel}${report.employee.workSchedule ? ` (${escapeHtml(report.employee.workSchedule)})` : ""}</span>
     <span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span>
     <span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span>
   </div>
@@ -1869,7 +2358,7 @@ function printReport() {
     <thead>
       <tr>
         <th>Data</th><th>Dia</th><th>Tipo</th><th>Empresa</th>
-        <th>Entrada</th><th>Saída almoço</th><th>Retorno almoço</th><th>Saída</th>
+        <th>Entrada</th><th>Saída almoço</th><th>Retorno almoço</th><th>Saída</th><th>Extras lançadas</th>
         <th>Previsto</th><th>Trabalhado</th><th>Extras Dia Útil</th><th>Extras Dom/Fer</th><th>Déficit</th>
       </tr>
     </thead>
@@ -1877,6 +2366,7 @@ function printReport() {
     <tfoot>
       <tr>
         <td colspan="8">TOTAIS DO PERÍODO</td>
+        <td>${formatMinutesClock(report.totalExtraLaunchedMinutes)}</td>
         <td>${formatMinutesClock(report.expectedMinutes)}</td>
         <td>${formatMinutesClock(report.totalWorkedMinutes)}</td>
         <td>${formatMinutesClock(report.totalOvertimeWeekdayMinutes)}</td>
@@ -1905,7 +2395,8 @@ function printReport() {
     § Tolerância legal (Art. 58, §1º da CLT) aplicada em ${report.toleranceDays} dia(s): variações de até
     ${CLT_TOLERANCE_PER_PUNCH_MINUTES} minutos por marcação, limitadas a ${CLT_TOLERANCE_DAILY_MINUTES} minutos diários,
     não foram computadas como hora extra nem como déficit. Ultrapassado o limite diário, a totalidade da variação foi
-    computada (Súmula 366 do TST). As colunas de horas extras estão segregadas por natureza do dia para aplicação do
+    computada (Súmula 366 do TST). A tolerância incide apenas sobre a jornada regular; períodos de hora extra lançados
+    pelo administrador (${formatMinutesClock(report.totalExtraLaunchedMinutes)} no período) foram computados integralmente. As colunas de horas extras estão segregadas por natureza do dia para aplicação do
     adicional previsto na convenção coletiva pela contabilidade. Este documento não contém valores financeiros.
   </p>
 
@@ -1970,7 +2461,7 @@ function describePunchActivity(punch, includeEmployee) {
 function slugify(value) {
   return String(value)
     .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[̀-ͯ]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/(^-|-$)/g, "");
@@ -1993,8 +2484,21 @@ function escapeHtml(value) {
 function formatCompanySegmentsText(segments) {
   return segments.map((segment) => {
     const period = `${formatTime(new Date(segment.start))} - ${formatTime(new Date(segment.end))}`;
+    if (segment.isExtra) return `${period} (hora extra)`;
     return segment.companyMismatch ? `${period} (empresa divergente no fechamento)` : period;
   }).join(" / ");
+}
+
+// Ex.: "18:00-20:00 Empresa B / 21:00-22:00 Empresa A"
+function formatExtraSegmentsText(segments) {
+  return (segments || [])
+    .map((segment) => `${formatTime(new Date(segment.start))}-${formatTime(new Date(segment.end))} ${segment.company}`.trim())
+    .join(" / ");
+}
+
+function describeUser(userId) {
+  const user = userId ? findUserById(userId) : null;
+  return user ? user.name : (userId || "usuário não identificado");
 }
 
 function formatCompanySegments(segments) {
@@ -2068,6 +2572,9 @@ function injectStyles() {
     .highlight-panel .metric strong { color: #212529; }
     .report-totals td { background-color: #eef1f6; border-top: 2px solid #8a94a6; }
     .tolerance-mark { color: #6b4de6; font-weight: bold; cursor: help; }
+    .punch-reverted td { opacity: 0.55; text-decoration: line-through; }
+    .punch-reverted td .muted-inline, .punch-reverted td .tag { text-decoration: none; display: block; }
+    .tag-extra { background-color: #fff1d6; color: #8a5a00; }
   `;
   document.head.appendChild(style);
 }

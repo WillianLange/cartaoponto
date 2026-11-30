@@ -1,12 +1,11 @@
 // --- CONFIGURAÇÕES SUPABASE ---
-const SUPABASE_URL = "https://ahknfgfinwbwczkgjfjf.supabase.co"; // <<< CORREÇÃO: URL base, sem /rest/v1/
-const SUPABASE_KEY = "sb_publishable_uR9PBom78o08tJwco0Hksg_ul9qqUuR"; // <<< ATENÇÃO: Substitua pela sua chave real
-
-const supabaseHeaders = {
-  "apikey": SUPABASE_KEY,
-  "Authorization": `Bearer ${SUPABASE_KEY}`,
-  "Content-Type": "application/json"
-};
+const SUPABASE_URL = "https://ahknfgfinwbwczkgjfjf.supabase.co";
+// Chave publicável: identifica o projeto. Quem libera os dados é o login
+// (Supabase Auth) somado às políticas de RLS do banco.
+const SUPABASE_KEY = "sb_publishable_uR9PBom78o08tJwco0Hksg_ul9qqUuR";
+// Domínio técnico das contas de acesso: o colaborador digita só o login.
+const AUTH_EMAIL_DOMAIN = "ponto.inovasolucoes.app";
+const ADMIN_USERS_FUNCTION = `${SUPABASE_URL}/functions/v1/admin-users`;
 
 // --- RESILIÊNCIA DE REDE ---
 // O banco remoto é tratado como instável: toda chamada tem timeout agressivo,
@@ -18,18 +17,27 @@ const API_BACKOFF_BASE_MS = 500;
 const API_BACKOFF_MAX_MS = 8000;
 const API_PAGE_SIZE = 1000; // Limite padrão de linhas por resposta do Supabase.
 const API_WRITE_CHUNK = 500;
-const OUTBOX_KEY = "inova-ponto-outbox-v1";
 const OUTBOX_RETRY_MAX_MS = 5 * 60 * 1000;
+const TOKEN_REFRESH_MARGIN_S = 90;
 
-const USER_COLUMNS = ["id", "name", "username", "password", "role", "journeyType", "department", "workSchedule", "expectedHoursWeekly", "isActive", "createdAt", "updatedAt", "companies"];
+// Chaves locais. Cache e fila são separados por usuário: um navegador
+// compartilhado nunca mistura dados nem envia batidas com a sessão de outro.
+const AUTH_SESSION_KEY = "inova-ponto-auth-v3";
+const CACHE_KEY_PREFIX = "inova-ponto-cache-v3:";
+const OUTBOX_KEY_PREFIX = "inova-ponto-outbox-v3:";
+// Chaves da v7 (o cache antigo guardava senhas em texto): migradas e apagadas.
+const LEGACY_KEYS = { db: "inova-ponto-browser-db-v2", session: "inova-ponto-browser-session-v2", outbox: "inova-ponto-outbox-v1" };
+
+const USER_COLUMNS = ["id", "name", "username", "role", "journeyType", "department", "workSchedule", "expectedHoursWeekly", "isActive", "createdAt", "updatedAt", "companies", "authId"];
 const PUNCH_COLUMNS = ["id", "employeeId", "punchType", "timestamp", "source", "notes", "createdAt", "company", "pairId", "revertedAt", "revertedBy", "revertReason"];
 
 class ApiError extends Error {
-  constructor(message, status, retryable) {
+  constructor(message, status, retryable, code = "") {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.retryable = retryable;
+    this.code = code;
   }
 }
 
@@ -48,32 +56,192 @@ function backoffDelay(attempt) {
   return Math.round(exp / 2 + Math.random() * (exp / 2)); // jitter
 }
 
-async function apiRequest(path, { method = "GET", headers = {}, body, timeoutMs = API_TIMEOUT_MS, retries = API_MAX_RETRIES, correlationId = makeId() } = {}) {
+function readJson(key, fallback = null) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (error) {
+    logEvent("error", "local_storage_corrupted", { key, message: error.message });
+    return fallback;
+  }
+}
+
+// Extrai a mensagem legível de respostas do PostgREST / Auth / Edge Function.
+function describeHttpError(status, body) {
+  const data = body && typeof body === "object" ? body : {};
+  const text = data.error || data.message || data.msg || data.error_description || (typeof body === "string" ? body : "");
+  return { message: String(text || `HTTP ${status}`).slice(0, 240), code: String(data.error_code || data.code || "") };
+}
+
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    throw new ApiError(error && error.name === "AbortError" ? `Tempo limite de ${timeoutMs / 1000}s excedido` : String((error && error.message) || error), 0, true);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function parseBody(response) {
+  const text = await response.text().catch(() => "");
+  try { return text ? JSON.parse(text) : null; } catch (error) { return text; }
+}
+
+// --- AUTENTICAÇÃO (Supabase Auth via REST, sem dependências) ---
+const authState = { session: null, refreshing: null };
+
+function loadAuthSession() {
+  authState.session = readJson(AUTH_SESSION_KEY);
+  return authState.session;
+}
+
+function saveAuthSession(payload) {
+  const expiresAt = Number(payload.expires_at) || Math.floor(Date.now() / 1000) + Number(payload.expires_in || 3600);
+  authState.session = {
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token,
+    expiresAt,
+    user: payload.user || (authState.session && authState.session.user) || null,
+  };
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(authState.session));
+  return authState.session;
+}
+
+function clearAuthSession() {
+  authState.session = null;
+  localStorage.removeItem(AUTH_SESSION_KEY);
+}
+
+function loginToEmail(login) {
+  return `${normalizeUsername(login)}@${AUTH_EMAIL_DOMAIN}`;
+}
+
+async function authCall(path, { method = "POST", body, bearer, retries = 1 } = {}) {
   for (let attempt = 0; ; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchWithTimeout(`${SUPABASE_URL}/auth/v1/${path}`, {
+        method,
+        headers: { apikey: SUPABASE_KEY, "Content-Type": "application/json", ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+      }, API_TIMEOUT_MS);
+      const data = await parseBody(response);
+      if (response.ok) return data;
+      const { message, code } = describeHttpError(response.status, data);
+      throw new ApiError(message, response.status, response.status >= 500 || response.status === 429, code);
+    } catch (error) {
+      if (!error.retryable || attempt >= retries) throw error;
+      await sleep(backoffDelay(attempt));
+    }
+  }
+}
+
+function authErrorMessage(error) {
+  const text = `${error.code} ${error.message}`.toLowerCase();
+  if (error.status === 0) return "Sem conexão com o servidor de acesso. Verifique a internet e tente de novo.";
+  if (text.includes("banned")) return "Acesso desativado. Procure o administrador do ponto.";
+  if (text.includes("invalid") && (text.includes("credential") || text.includes("grant"))) return "Login ou senha inválidos.";
+  if (text.includes("same_password") || text.includes("different from the old")) return "A nova senha precisa ser diferente da atual.";
+  if (text.includes("weak") || text.includes("password should")) return "Senha fraca: use pelo menos 8 caracteres, misturando letras e números.";
+  if (error.status === 429) return "Muitas tentativas seguidas. Aguarde alguns minutos.";
+  return `Falha no acesso: ${error.message}`;
+}
+
+async function signIn(login, password) {
+  const data = await authCall("token?grant_type=password", { body: { email: loginToEmail(login), password } });
+  return saveAuthSession(data);
+}
+
+// Uma única renovação por vez, mesmo com várias chamadas simultâneas.
+async function refreshSession() {
+  if (authState.refreshing) return authState.refreshing;
+  const current = authState.session;
+  if (!current || !current.refreshToken) throw new ApiError("Sessão ausente.", 401, false, "no_session");
+  authState.refreshing = (async () => {
+    try {
+      return saveAuthSession(await authCall("token?grant_type=refresh_token", { body: { refresh_token: current.refreshToken }, retries: 2 }));
+    } catch (error) {
+      if (error.status >= 400 && error.status < 500) {
+        clearAuthSession();
+        throw new ApiError("Sessão expirada. Entre novamente.", 401, false, "session_expired");
+      }
+      throw error; // rede: mantém a sessão para tentar depois
+    } finally {
+      authState.refreshing = null;
+    }
+  })();
+  return authState.refreshing;
+}
+
+async function getAccessToken() {
+  const session = authState.session;
+  if (!session) throw new ApiError("Sessão ausente.", 401, false, "no_session");
+  if (session.expiresAt - TOKEN_REFRESH_MARGIN_S <= Date.now() / 1000) {
+    return (await refreshSession()).accessToken;
+  }
+  return session.accessToken;
+}
+
+async function signOutRemote() {
+  const session = authState.session;
+  if (!session) return;
+  try {
+    await authCall("logout", { bearer: session.accessToken, retries: 0 });
+  } catch (error) {
+    logEvent("warn", "logout_remote_failed", { message: error.message });
+  }
+}
+
+function mustChangePassword(user) {
+  return Boolean(user && user.app_metadata && user.app_metadata.must_change_password
+    && !(user.user_metadata && user.user_metadata.password_changed_at));
+}
+
+async function changeOwnPassword(currentPassword, newPassword) {
+  const login = state.me.username;
+  await signIn(login, currentPassword); // confirma a senha atual e renova a sessão
+  const user = await authCall("user", {
+    method: "PUT",
+    bearer: await getAccessToken(),
+    body: { password: newPassword, data: { password_changed_at: new Date().toISOString() } },
+    retries: 0,
+  });
+  authState.session.user = user;
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(authState.session));
+  return user;
+}
+
+// --- API REST (PostgREST) autenticada ---
+async function apiRequest(path, { method = "GET", headers = {}, body, timeoutMs = API_TIMEOUT_MS, retries = API_MAX_RETRIES, correlationId = makeId() } = {}) {
+  let refreshedAfter401 = false;
+  for (let attempt = 0; ; attempt++) {
     const startedAt = Date.now();
     try {
-      const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+      const token = await getAccessToken();
+      const response = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/${path}`, {
         method,
-        headers: { ...supabaseHeaders, ...headers },
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...headers },
         body,
-        signal: controller.signal,
-      });
+      }, timeoutMs);
       if (response.ok) return response;
-      const detail = await response.text().catch(() => "");
-      throw new ApiError(`HTTP ${response.status} ${detail.slice(0, 200)}`.trim(), response.status, response.status >= 500 || response.status === 429);
+      const { message, code } = describeHttpError(response.status, await parseBody(response));
+      if (response.status === 401 && !refreshedAfter401) {
+        refreshedAfter401 = true; // token revogado ou expirado: renova uma vez e repete
+        await refreshSession();
+        attempt -= 1;
+        continue;
+      }
+      throw new ApiError(message, response.status, response.status >= 500 || response.status === 429, code);
     } catch (error) {
-      const apiError = error instanceof ApiError
-        ? error
-        : new ApiError(error && error.name === "AbortError" ? `Tempo limite de ${timeoutMs / 1000}s excedido` : String((error && error.message) || error), 0, true);
+      const apiError = error instanceof ApiError ? error : new ApiError(String((error && error.message) || error), 0, true);
       logEvent("warn", "api_request_failed", {
         correlationId, method, path: path.split("?")[0], attempt, status: apiError.status, elapsedMs: Date.now() - startedAt, message: apiError.message,
       });
+      if (apiError.code === "session_expired") onSessionExpired();
       if (!apiError.retryable || attempt >= retries) throw apiError;
       await sleep(backoffDelay(attempt));
-    } finally {
-      clearTimeout(timer);
     }
   }
 }
@@ -82,10 +250,10 @@ async function apiRequest(path, { method = "GET", headers = {}, body, timeoutMs 
 // A ordenação estável (timestamp + id) garante páginas sem buracos nem repetição.
 // O laço só termina com uma página vazia, o que também cobre servidores
 // configurados com limite menor que API_PAGE_SIZE.
-async function apiFetchAll(table, { order = "id.asc", filter = "", pageSize = API_PAGE_SIZE, correlationId = makeId() } = {}) {
+async function apiFetchAll(table, { order = "id.asc", filter = "", select = "*", pageSize = API_PAGE_SIZE, correlationId = makeId() } = {}) {
   const rows = [];
   for (let offset = 0; ; ) {
-    const query = `${table}?select=*${filter ? `&${filter}` : ""}&order=${order}&limit=${pageSize}&offset=${offset}`;
+    const query = `${table}?select=${select}${filter ? `&${filter}` : ""}&order=${order}&limit=${pageSize}&offset=${offset}`;
     const page = await (await apiRequest(query, { correlationId })).json();
     if (!Array.isArray(page) || page.length === 0) break;
     rows.push(...page);
@@ -98,91 +266,213 @@ function pickColumns(record, columns) {
   return Object.fromEntries(columns.map((column) => [column, record[column] === undefined ? null : record[column]]));
 }
 
-async function apiUpsert(table, records, options = {}) {
-  const columns = table === "users" ? USER_COLUMNS : PUNCH_COLUMNS;
+// Inserção idempotente: reenviar um id já gravado não faz nada (ON CONFLICT DO NOTHING).
+// Exige apenas permissão de INSERT, que é o que o colaborador tem.
+async function apiInsertPunches(records, options = {}) {
   for (let index = 0; index < records.length; index += API_WRITE_CHUNK) {
-    const chunk = records.slice(index, index + API_WRITE_CHUNK).map((record) => pickColumns(record, columns));
-    await apiRequest(table, {
+    const chunk = records.slice(index, index + API_WRITE_CHUNK).map((record) => pickColumns(record, PUNCH_COLUMNS));
+    await apiRequest("punches", {
       method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      headers: { Prefer: "resolution=ignore-duplicates,return=minimal" },
       body: JSON.stringify(chunk),
       ...options,
     });
   }
 }
 
-// --- OUTBOX (fila local de escritas pendentes) ---
-// Escritas são idempotentes (upsert por id), então reenvio é seguro.
-// A fila guarda a versão mais recente de cada registro.
+// Reversão: o servidor define autor e horário; só reverte o que ainda está ativo.
+async function apiRevertPunch(id, reason, options = {}) {
+  const response = await apiRequest(`punches?id=eq.${encodeURIComponent(id)}&revertedAt=is.null&select=id,revertedAt,revertedBy`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ revertedAt: nowIso(), revertReason: reason }),
+    ...options,
+  });
+  const rows = await response.json();
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
+// Chamada à Edge Function de gestão de usuários (somente administrador, online).
+async function callAdminUsers(payload, { retries = 0 } = {}) {
+  const correlationId = makeId();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const response = await fetchWithTimeout(ADMIN_USERS_FUNCTION, {
+        method: "POST",
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${await getAccessToken()}`, "Content-Type": "application/json", "X-Correlation-Id": correlationId },
+        body: JSON.stringify(payload),
+      }, 15000);
+      const data = await parseBody(response);
+      if (response.ok && data && data.ok) return data.user;
+      const { message, code } = describeHttpError(response.status, data);
+      throw new ApiError(message, response.status, response.status >= 502, code);
+    } catch (error) {
+      logEvent("warn", "admin_users_failed", { correlationId, action: payload.action, attempt, status: error.status, message: error.message });
+      if (error.code === "session_expired") onSessionExpired();
+      if (!error.retryable || attempt >= retries) {
+        if (error.status === 0) throw new Error("Sem conexão: o cadastro de usuários exige internet. Nada foi alterado.");
+        throw error;
+      }
+      await sleep(backoffDelay(attempt));
+    }
+  }
+}
+
+// --- OUTBOX (fila local de escritas pendentes, por usuário) ---
+// inserts: batidas novas (idempotentes por id). reverts: reversões pendentes.
+// rejected: o servidor recusou de forma definitiva; fica visível para o admin.
 const outbox = {
-  pending: { users: {}, punches: {} },
+  ownerId: null,
+  pending: { inserts: {}, reverts: {} },
+  rejected: [],
   flushing: null,
   retryTimer: null,
   retryAttempt: 0,
   lastError: "",
 };
 
-function loadOutbox() {
-  try {
-    const raw = localStorage.getItem(OUTBOX_KEY);
-    const parsed = raw ? JSON.parse(raw) : null;
-    outbox.pending = {
-      users: (parsed && parsed.users) || {},
-      punches: (parsed && parsed.punches) || {},
-    };
-  } catch (error) {
-    logEvent("error", "outbox_load_failed", { message: error.message });
-    outbox.pending = { users: {}, punches: {} };
-  }
+function outboxKey(profileId) {
+  return `${OUTBOX_KEY_PREFIX}${profileId}`;
+}
+
+function loadOutbox(profileId) {
+  const parsed = readJson(outboxKey(profileId), {});
+  outbox.ownerId = profileId;
+  outbox.pending = { inserts: parsed.inserts || {}, reverts: parsed.reverts || {} };
+  outbox.rejected = Array.isArray(parsed.rejected) ? parsed.rejected : [];
+  outbox.retryAttempt = 0;
+  outbox.lastError = "";
+}
+
+function resetOutbox() {
+  if (outbox.retryTimer) clearTimeout(outbox.retryTimer);
+  outbox.ownerId = null;
+  outbox.pending = { inserts: {}, reverts: {} };
+  outbox.rejected = [];
+  outbox.retryTimer = null;
+  outbox.retryAttempt = 0;
+  outbox.lastError = "";
 }
 
 function saveOutbox() {
-  localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox.pending));
+  if (!outbox.ownerId) return;
+  const key = outboxKey(outbox.ownerId);
+  if (!pendingCount() && !outbox.rejected.length) {
+    localStorage.removeItem(key);
+    return;
+  }
+  localStorage.setItem(key, JSON.stringify({ ...outbox.pending, rejected: outbox.rejected.slice(-50) }));
 }
 
 function pendingCount() {
-  return Object.keys(outbox.pending.users).length + Object.keys(outbox.pending.punches).length;
+  return Object.keys(outbox.pending.inserts).length + Object.keys(outbox.pending.reverts).length;
 }
 
-function enqueueWrites(table, records) {
+function enqueueInserts(records) {
   records.forEach((record) => {
-    outbox.pending[table][record.id] = JSON.parse(JSON.stringify(record));
+    outbox.pending.inserts[record.id] = JSON.parse(JSON.stringify(record));
   });
   saveOutbox();
 }
 
+function enqueueRevert(record) {
+  // Ainda não enviada: a reversão viaja junto com a própria inserção (admin).
+  if (outbox.pending.inserts[record.id]) {
+    outbox.pending.inserts[record.id] = JSON.parse(JSON.stringify(record));
+  } else {
+    outbox.pending.reverts[record.id] = { id: record.id, revertReason: record.revertReason, queuedAt: nowIso() };
+  }
+  saveOutbox();
+}
+
+function quarantine(kind, record, error) {
+  outbox.rejected.push({ kind, id: record.id, record, message: error.message, status: error.status, at: nowIso() });
+  logEvent("error", "outbox_record_rejected", { kind, id: record.id, status: error.status, message: error.message });
+  toast(`O servidor recusou um registro: ${error.message}`);
+}
+
 // Persiste localmente, enfileira e tenta sincronizar. Retorna true se a nuvem confirmou.
-async function persistRecords(table, records) {
+async function persistPunches(records) {
   if (!records.length) return true;
-  enqueueWrites(table, records);
+  enqueueInserts(records);
   persistDatabase();
   return flushOutbox();
 }
 
+async function persistRevert(records) {
+  records.forEach(enqueueRevert);
+  persistDatabase();
+  return flushOutbox();
+}
+
+async function flushInserts(correlationId) {
+  const snapshot = Object.values(outbox.pending.inserts);
+  if (!snapshot.length) return;
+  const settle = (records) => {
+    records.forEach((record) => {
+      const current = outbox.pending.inserts[record.id];
+      if (current && JSON.stringify(current) === JSON.stringify(record)) delete outbox.pending.inserts[record.id];
+    });
+    saveOutbox();
+  };
+  try {
+    await apiInsertPunches(snapshot, { correlationId });
+    settle(snapshot);
+  } catch (error) {
+    if (error.retryable !== false || error.code === "session_expired") throw error;
+    // Recusa definitiva num lote: isola registro a registro para não travar a fila.
+    for (const record of snapshot) {
+      try {
+        await apiInsertPunches([record], { correlationId, retries: 1 });
+      } catch (single) {
+        if (single.retryable !== false || single.code === "session_expired") throw single;
+        quarantine("insert", record, single);
+      }
+      settle([record]);
+    }
+  }
+}
+
+async function flushReverts(correlationId) {
+  for (const item of Object.values(outbox.pending.reverts)) {
+    try {
+      const row = await apiRevertPunch(item.id, item.revertReason, { correlationId });
+      if (row) applyServerRevert(row);
+      else logEvent("warn", "revert_noop", { correlationId, id: item.id }); // já revertida em outro dispositivo
+    } catch (error) {
+      if (error.retryable !== false || error.code === "session_expired") throw error;
+      quarantine("revert", item, error);
+    }
+    delete outbox.pending.reverts[item.id];
+    saveOutbox();
+  }
+}
+
+function applyServerRevert(row) {
+  const punch = state.db.punches.find((item) => item.id === row.id);
+  if (!punch) return;
+  punch.revertedAt = row.revertedAt;
+  punch.revertedBy = row.revertedBy;
+}
+
 async function flushOutbox() {
+  if (!outbox.ownerId || !authState.session) return pendingCount() === 0;
   if (outbox.flushing) return outbox.flushing;
   outbox.flushing = (async () => {
     const correlationId = makeId();
     try {
-      for (const table of ["users", "punches"]) { // usuários antes das batidas (FK)
-        const snapshot = Object.values(outbox.pending[table]);
-        if (!snapshot.length) continue;
-        await apiUpsert(table, snapshot, { correlationId });
-        snapshot.forEach((record) => {
-          const current = outbox.pending[table][record.id];
-          if (current && JSON.stringify(current) === JSON.stringify(record)) delete outbox.pending[table][record.id];
-        });
-        saveOutbox();
-      }
+      await flushInserts(correlationId);
+      await flushReverts(correlationId);
       outbox.retryAttempt = 0;
       outbox.lastError = "";
       state.cloudStatus = "online";
+      persistDatabase();
       return pendingCount() === 0;
     } catch (error) {
       outbox.lastError = error.message;
       logEvent("error", "outbox_flush_failed", { correlationId, pending: pendingCount(), message: error.message });
-      if (error.retryable !== false) state.cloudStatus = "offline";
-      scheduleOutboxRetry();
+      if (error.status === 0 || error.retryable) state.cloudStatus = "offline";
+      if (error.code !== "session_expired") scheduleOutboxRetry();
       return false;
     } finally {
       outbox.flushing = null;
@@ -204,15 +494,39 @@ function scheduleOutboxRetry() {
 
 // Registros pendentes prevalecem sobre a cópia da nuvem (são mais recentes).
 function mergePendingInto(database) {
-  ["users", "punches"].forEach((table) => {
-    const pending = Object.values(outbox.pending[table]);
-    if (!pending.length) return;
-    const normalize = table === "users" ? normalizeUser : normalizePunch;
-    const byId = new Map(database[table].map((record) => [record.id, record]));
-    pending.map(normalize).filter(Boolean).forEach((record) => byId.set(record.id, record));
-    database[table] = Array.from(byId.values());
+  const pending = Object.values(outbox.pending.inserts).map(normalizePunch).filter(Boolean);
+  const byId = new Map(database.punches.map((record) => [record.id, record]));
+  pending.forEach((record) => byId.set(record.id, record));
+  Object.values(outbox.pending.reverts).forEach((item) => {
+    const punch = byId.get(item.id);
+    if (punch && !punch.revertedAt) byId.set(item.id, { ...punch, revertedAt: item.queuedAt, revertedBy: outbox.ownerId, revertReason: item.revertReason });
   });
+  database.punches = Array.from(byId.values());
   return database;
+}
+
+// Batidas feitas na v7 sem conexão continuam valendo: entram na fila do dono.
+function adoptLegacyOutbox(profile) {
+  const legacy = readJson(LEGACY_KEYS.outbox);
+  if (!legacy) return;
+  const remaining = {};
+  const adopted = [];
+  Object.values(legacy.punches || {}).map(normalizePunch).filter(Boolean).forEach((punch) => {
+    if (profile.role === "admin" || punch.employeeId === profile.id) adopted.push(punch);
+    else remaining[punch.id] = punch; // de outro colaborador neste navegador: aguarda o dono entrar
+  });
+  if (adopted.length) {
+    enqueueInserts(adopted);
+    logEvent("info", "legacy_outbox_adopted", { count: adopted.length, profileId: profile.id });
+  }
+  if (Object.keys(remaining).length) localStorage.setItem(LEGACY_KEYS.outbox, JSON.stringify({ punches: remaining }));
+  else localStorage.removeItem(LEGACY_KEYS.outbox);
+}
+
+function purgeLegacyStorage() {
+  // O cache da v7 continha senhas em texto puro: removido na primeira abertura da v8.
+  localStorage.removeItem(LEGACY_KEYS.db);
+  localStorage.removeItem(LEGACY_KEYS.session);
 }
 
 // Atualiza o estado local com as batidas do dia direto da nuvem, reduzindo
@@ -225,11 +539,11 @@ async function refreshDayFromCloud(employeeId, dateKey) {
     const end = addDays(start, 1);
     end.setHours(0, 0, 0, 0);
     const filter = `employeeId=eq.${encodeURIComponent(employeeId)}&timestamp=gte.${encodeURIComponent(start.toISOString())}&timestamp=lt.${encodeURIComponent(end.toISOString())}`;
-    const response = await apiRequest(`punches?select=*&${filter}`, { timeoutMs: 5000, retries: 1 });
+    const response = await apiRequest(`punches?select=${PUNCH_COLUMNS.join(",")}&${filter}`, { timeoutMs: 5000, retries: 1 });
     const rows = await response.json();
     const byId = new Map(state.db.punches.map((punch) => [punch.id, punch]));
     rows.map(normalizePunch).filter(Boolean).forEach((punch) => {
-      if (!outbox.pending.punches[punch.id]) byId.set(punch.id, punch);
+      if (!outbox.pending.inserts[punch.id] && !outbox.pending.reverts[punch.id]) byId.set(punch.id, punch);
     });
     state.db.punches = Array.from(byId.values());
     return true;
@@ -239,9 +553,6 @@ async function refreshDayFromCloud(employeeId, dateKey) {
   }
 }
 // ------------------------------
-
-const STORAGE_KEY = "inova-ponto-browser-db-v2";
-const SESSION_KEY = "inova-ponto-browser-session-v2";
 
 const PUNCH_TYPES = [
   { value: "clock_in", label: "Entrada" },
@@ -331,6 +642,7 @@ const state = {
   reportFilters: null,
   report: null,
   cloudStatus: "unknown", // online | offline | unknown
+  mustChangePassword: false,
 };
 
 const dom = {
@@ -380,6 +692,7 @@ const dom = {
   punchButtons: Array.from(document.querySelectorAll(".punch-btn")),
   todayPunchTable: document.getElementById("todayPunchTable"),
   profileForm: document.getElementById("profileForm"),
+  passwordChangeNotice: document.getElementById("passwordChangeNotice"),
   reportForm: document.getElementById("reportForm"),
   reportEmployee: document.getElementById("reportEmployee"),
   reportCompany: document.getElementById("reportCompany"),
@@ -395,26 +708,99 @@ bootstrap();
 async function bootstrap() {
   bindEvents(); // Garante que o evento de form (submit) seja capturado imediatamente
   try {
-    loadOutbox();
-    state.db = await loadDatabase();
-    await seedInitialData();
+    purgeLegacyStorage();
+    renderBrandMessage();
+    renderPunchTypeOptions();
+    setInitialDates();
+    updateClock();
+    setInterval(updateClock, 1000);
     window.addEventListener("online", () => {
       state.cloudStatus = "unknown";
       flushOutbox();
     });
-    if (pendingCount()) flushOutbox();
-    renderBrandMessage();
-    renderPunchTypeOptions();
-    setInitialDates();
-    restoreSession();
-    updateClock();
-    renderStorageBadge();
-    setInterval(updateClock, 1000);
-    refreshUi();
-    isAppReady = true; // Libera o sistema após carregar os dados
+    if (loadAuthSession()) await startSession({ restoring: true });
   } catch (error) {
-    console.error("Erro na inicialização:", error);
+    logEvent("error", "bootstrap_failed", { message: error.message });
+  } finally {
+    isAppReady = true;
+    refreshUi();
   }
+}
+
+// Carrega perfil e dados do usuário autenticado. Sem rede, usa o cache local
+// do próprio usuário (o app nunca trava por queda de conexão).
+async function startSession({ restoring = false } = {}) {
+  const authUser = authState.session && authState.session.user;
+  if (!authUser || !authUser.id) throw new ApiError("Sessão sem usuário.", 401, false, "no_session");
+  let profile = null;
+  try {
+    const rows = await (await apiRequest(`users?select=${USER_COLUMNS.join(",")}&authId=eq.${encodeURIComponent(authUser.id)}`, { retries: 1 })).json();
+    profile = rows[0] ? normalizeUser(rows[0]) : null;
+    state.cloudStatus = "online";
+    if (!profile) {
+      clearAuthSession();
+      throw new Error("Sua conta não tem perfil de ponto ativo. Procure o administrador.");
+    }
+  } catch (error) {
+    if (error.code === "session_expired" || !(error instanceof ApiError) || !(error.status === 0 || error.retryable)) throw error;
+    const cached = readJson(`${CACHE_KEY_PREFIX}${authUser.profileId || ""}`) || findCachedProfile(authUser.id);
+    if (!cached) throw new Error("Sem conexão com o servidor e sem cópia local deste usuário. Tente de novo com internet.");
+    profile = cached.me;
+    state.cloudStatus = "offline";
+  }
+
+  authState.session.user.profileId = profile.id;
+  localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(authState.session));
+  loadOutbox(profile.id);
+  adoptLegacyOutbox(profile);
+  state.db = await loadDatabase(profile);
+  state.me = findUserById(profile.id) || profile;
+  state.mustChangePassword = mustChangePassword(authState.session.user);
+  if (!restoring) {
+    state.activeSection = state.mustChangePassword ? "profileSection" : "dashboardSection";
+    state.selectedPunchDay = todayKey();
+  }
+  if (pendingCount()) flushOutbox();
+}
+
+function findCachedProfile(authId) {
+  for (let index = 0; index < localStorage.length; index++) {
+    const key = localStorage.key(index);
+    if (!key || !key.startsWith(CACHE_KEY_PREFIX)) continue;
+    const cached = readJson(key);
+    if (cached && cached.me && cached.me.authId === authId) return cached;
+  }
+  return null;
+}
+
+function cacheKey() {
+  return state.me ? `${CACHE_KEY_PREFIX}${state.me.id}` : null;
+}
+
+let sessionExpiredNotified = false;
+function onSessionExpired() {
+  if (!state.me || sessionExpiredNotified) return;
+  sessionExpiredNotified = true;
+  const pending = pendingCount();
+  endSession();
+  toast(pending
+    ? `Sessão expirada. Entre novamente para enviar ${pending} registro(s) pendente(s), que continuam guardados neste navegador.`
+    : "Sessão expirada. Entre novamente.");
+}
+
+// Encerra a sessão local. A fila de pendências do usuário é preservada.
+function endSession({ dropCache = false } = {}) {
+  if (dropCache && cacheKey()) localStorage.removeItem(cacheKey());
+  clearAuthSession();
+  resetOutbox();
+  state.me = null;
+  state.db = createEmptyDatabase();
+  state.report = null;
+  state.reportFilters = null;
+  state.adjustmentFilters = null;
+  state.mustChangePassword = false;
+  state.activeSection = "dashboardSection";
+  refreshUi();
 }
 
 function bindEvents() {
@@ -467,7 +853,11 @@ function renderAuthState() {
   document.querySelectorAll(".admin-only").forEach((element) => {
     element.classList.toggle("hidden", !isAdmin);
   });
-  showSection(state.activeSection);
+  dom.navButtons.forEach((button) => {
+    button.disabled = state.mustChangePassword && button.dataset.section !== "profileSection";
+  });
+  if (dom.passwordChangeNotice) dom.passwordChangeNotice.classList.toggle("hidden", !state.mustChangePassword);
+  showSection(state.mustChangePassword ? "profileSection" : state.activeSection);
 }
 
 function renderBrandMessage() {
@@ -494,6 +884,7 @@ function showSection(sectionId) {
 
 function canAccessSection(sectionId) {
   if (!state.me) return false; // Não autenticado
+  if (state.mustChangePassword) return sectionId === "profileSection";
   if (["employeesSection", "adjustmentsSection", "reportsSection", "backupSection"].includes(sectionId)) {
     return state.me.role === "admin";
   }
@@ -1068,6 +1459,7 @@ function renderCompanyReport() {
 
 function renderProfileForm() {
   dom.profileForm.elements.username.value = state.me.username;
+  dom.profileForm.elements.currentPassword.labels[0].textContent = state.mustChangePassword ? "Senha atual (a que você usou para entrar)" : "Senha atual";
 }
 
 function renderPunchTable(container, punches, allowDelete) {
@@ -1116,45 +1508,54 @@ function renderPunchTable(container, punches, allowDelete) {
   `;
 }
 
-function onLogin(event) {
+async function onLogin(event) {
   event.preventDefault();
 
   if (!isAppReady) {
-    toast("Conectando ao banco de dados, aguarde um instante...");
+    toast("Carregando o sistema, aguarde um instante...");
     return;
   }
 
+  const submit = dom.loginForm.querySelector('button[type="submit"]');
   const formData = new FormData(dom.loginForm);
   const username = normalizeUsername(formData.get("username"));
   const password = String(formData.get("password") || "");
-  const user = state.db.users.find((item) => item.username === username && item.isActive);
-
-  if (!user || user.password !== password) {
-    toast("Login ou senha inválidos.");
+  if (!username || !password) {
+    toast("Informe login e senha.");
     return;
   }
 
-  state.me = user;
-  localStorage.setItem(SESSION_KEY, user.id);
-  dom.loginForm.reset();
-  state.activeSection = "dashboardSection";
-  state.selectedPunchDay = todayKey();
-  refreshUi();
-  toast("Acesso realizado com sucesso.");
+  submit.disabled = true;
+  submit.textContent = "Entrando...";
+  try {
+    await signIn(username, password);
+    sessionExpiredNotified = false;
+    await startSession();
+    dom.loginForm.reset();
+    refreshUi();
+    toast(state.mustChangePassword ? "Acesso realizado. Defina sua nova senha para continuar." : "Acesso realizado com sucesso.");
+  } catch (error) {
+    clearAuthSession();
+    logEvent("warn", "login_failed", { username, status: error.status, message: error.message });
+    toast(error instanceof ApiError ? authErrorMessage(error) : error.message);
+  } finally {
+    submit.disabled = false;
+    submit.textContent = "Entrar";
+  }
 }
 
-function logout() {
-  state.me = null;
-  state.report = null;
-  state.reportFilters = null;
-  state.adjustmentFilters = null;
-  state.activeSection = "dashboardSection";
-  localStorage.removeItem(SESSION_KEY);
-  refreshUi();
+async function logout() {
+  const pending = pendingCount();
+  if (pending && !window.confirm(`Há ${pending} registro(s) ainda não enviados à nuvem. Eles ficam guardados neste navegador e serão enviados no seu próximo acesso. Sair mesmo assim?`)) {
+    return;
+  }
+  await signOutRemote();
+  endSession({ dropCache: true });
 }
 
 async function onSaveEmployee(event) {
   event.preventDefault();
+  const submit = dom.employeeForm.querySelector('button[type="submit"]');
 
   try {
     const formData = new FormData(dom.employeeForm);
@@ -1170,58 +1571,40 @@ async function onSaveEmployee(event) {
 
     if (!name) throw new Error("Informe o nome do colaborador.");
     if (!username) throw new Error("Informe o login do colaborador.");
+    if (!/^[a-z0-9][a-z0-9._-]{1,39}$/.test(username)) throw new Error("Login inválido: use letras minúsculas, números, ponto, hífen ou sublinhado (sem espaços ou acentos).");
     if (!JOURNEY_TYPES[journeyType]) throw new Error("Selecione um tipo de jornada válido.");
-
     if (!companies.length) throw new Error("Cadastre pelo menos uma empresa para o colaborador.");
+    if (password && password.length < 8) throw new Error("A senha deve ter pelo menos 8 caracteres.");
     ensureUniqueUsername(username, employeeId || null);
 
-    let userToSave = null;
-    let successMessage = "";
+    const fields = { name, journeyType, department, companies, workSchedule, expectedHoursWeekly };
+    let payload;
     if (employeeId) {
       const employee = findUserById(employeeId);
       if (!employee || employee.role !== "employee") throw new Error("Colaborador não encontrado.");
-      if (password && password.length < 6) throw new Error("A senha deve ter pelo menos 6 caracteres.");
-
-      employee.name = name;
-      employee.username = username;
-      employee.journeyType = journeyType;
-      employee.department = department;
-      employee.companies = companies;
-      employee.workSchedule = workSchedule;
-      employee.expectedHoursWeekly = expectedHoursWeekly;
-      employee.updatedAt = nowIso();
-      if (password) employee.password = password;
-      userToSave = employee;
-      successMessage = "Colaborador atualizado.";
+      payload = { action: "update", id: employeeId, ...fields, username, ...(password ? { password } : {}) };
     } else {
-      if (password.length < 6) throw new Error("Informe uma senha inicial com pelo menos 6 caracteres.");
-      const newUser = {
-        id: makeId(),
-        name,
-        username,
-        password,
-        role: "employee",
-        journeyType,
-        department,
-        companies,
-        workSchedule,
-        expectedHoursWeekly,
-        isActive: true,
-        createdAt: nowIso(),
-        updatedAt: nowIso(),
-      };
-      state.db.users.push(newUser);
-      userToSave = newUser;
-      successMessage = "Colaborador cadastrado.";
+      if (!password) throw new Error("Informe uma senha inicial com pelo menos 8 caracteres.");
+      payload = { action: "create", ...fields, username, password };
     }
 
-    const synced = await persistRecords("users", [userToSave]);
-    toast(withSyncNote(successMessage, synced));
+    submit.disabled = true;
+    // Atualização é idempotente (pode repetir); criação não repete para não duplicar conta.
+    const saved = normalizeUser(await callAdminUsers(payload, { retries: employeeId ? 2 : 0 }));
+    const index = state.db.users.findIndex((user) => user.id === saved.id);
+    if (index >= 0) state.db.users[index] = saved;
+    else state.db.users.push(saved);
+    persistDatabase();
+    toast(employeeId
+      ? (password ? "Colaborador atualizado. A nova senha vale a partir do próximo acesso e deverá ser trocada pelo colaborador." : "Colaborador atualizado.")
+      : "Colaborador cadastrado. No primeiro acesso ele deverá trocar a senha inicial.");
     resetEmployeeForm();
     refreshUi();
     showSection("employeesSection");
   } catch (error) {
     toast(error.message);
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -1418,28 +1801,40 @@ async function onSelfPunch(type) {
 
 async function onUpdateCredentials(event) {
   event.preventDefault();
+  const submit = dom.profileForm.querySelector('button[type="submit"]');
 
   try {
     const formData = new FormData(dom.profileForm);
-    const username = normalizeUsername(formData.get("username"));
     const currentPassword = String(formData.get("currentPassword") || "");
     const newPassword = String(formData.get("newPassword") || "");
+    const confirmPassword = String(formData.get("confirmPassword") || "");
 
-    if (!username) throw new Error("Informe o novo login.");
-    if (state.me.password !== currentPassword) throw new Error("Senha atual inválida.");
-    if (newPassword.length < 6) throw new Error("A nova senha deve ter pelo menos 6 caracteres.");
+    if (!currentPassword) throw new Error("Informe a senha atual.");
+    if (newPassword.length < 8) throw new Error("A nova senha deve ter pelo menos 8 caracteres.");
+    if (newPassword.length > 72) throw new Error("A nova senha deve ter no máximo 72 caracteres.");
+    if (newPassword !== confirmPassword) throw new Error("A confirmação não confere com a nova senha.");
+    if (newPassword === currentPassword) throw new Error("A nova senha precisa ser diferente da atual.");
 
-    ensureUniqueUsername(username, state.me.id);
-    state.me.username = username;
-    state.me.password = newPassword;
-    state.me.updatedAt = nowIso();
-    const synced = await persistRecords("users", [state.me]);
+    submit.disabled = true;
+    try {
+      await changeOwnPassword(currentPassword, newPassword);
+    } catch (error) {
+      if (error instanceof ApiError) {
+        const text = `${error.code} ${error.message}`.toLowerCase();
+        throw new Error(text.includes("invalid") && text.includes("credential") ? "Senha atual inválida." : authErrorMessage(error));
+      }
+      throw error;
+    }
+    const wasForced = state.mustChangePassword;
+    state.mustChangePassword = false;
+    dom.profileForm.reset();
     refreshUi();
-    dom.profileForm.elements.currentPassword.value = "";
-    dom.profileForm.elements.newPassword.value = "";
-    toast(withSyncNote("Credenciais atualizadas.", synced));
+    if (wasForced) showSection("dashboardSection");
+    toast("Senha alterada. Use a nova senha nos próximos acessos.");
   } catch (error) {
     toast(error.message);
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -1477,27 +1872,32 @@ function exportBackup() {
 function importBackup(event) {
   const [file] = event.target.files || [];
   if (!file) return;
-  if (!window.confirm("Importar um backup substituirá os dados atuais deste navegador. Deseja continuar?")) {
+  if (!state.me || state.me.role !== "admin") {
+    event.target.value = "";
+    toast("Somente o administrador importa backups.");
+    return;
+  }
+  if (!window.confirm("A importação envia para a nuvem as batidas do arquivo que ainda não existem. Registros existentes não são alterados. Deseja continuar?")) {
     event.target.value = "";
     return;
   }
 
   const reader = new FileReader();
-  reader.onload = async () => { // CORREÇÃO: Adicionado async para permitir await
+  reader.onload = async () => {
     try {
       const parsed = JSON.parse(String(reader.result || "{}"));
       const imported = normalizeDatabase(parsed);
-      if (!imported.users.some((user) => user.role === "admin" && user.isActive)) {
-        throw new Error("O backup não contém um administrador ativo.");
-      }
-      state.db = imported;
-      enqueueWrites("users", state.db.users);
-      enqueueWrites("punches", state.db.punches);
-      persistDatabase();
-      const synced = await flushOutbox();
-      restoreSession();
+      const knownUsers = new Set(state.db.users.map((user) => user.id));
+      const existing = new Set(state.db.punches.map((punch) => punch.id));
+      const fresh = imported.punches.filter((punch) => !existing.has(punch.id) && knownUsers.has(punch.employeeId));
+      const orphans = imported.punches.filter((punch) => !knownUsers.has(punch.employeeId)).length;
+      state.db.punches.push(...fresh);
+      const synced = await persistPunches(fresh);
       refreshUi();
-      toast(withSyncNote("Backup importado com sucesso.", synced));
+      const notes = [`${fresh.length} batida(s) nova(s) importada(s).`];
+      if (orphans) notes.push(`${orphans} ignorada(s) por pertencer a usuário inexistente.`);
+      if (imported.users.length) notes.push("Cadastros de usuários do arquivo não são importados.");
+      toast(withSyncNote(notes.join(" "), synced));
     } catch (error) {
       logEvent("error", "backup_import_failed", { message: error.message });
       toast(`Não foi possível importar o backup. ${error.message || ""}`.trim());
@@ -1568,7 +1968,7 @@ function downloadReportCsv() {
     ],
   ];
 
-  const csv = `﻿${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  const csv = `${CSV_BOM}${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(state.report.employee.name)}-${state.report.startDate}-${state.report.endDate}.csv`;
   downloadBlob(blob, fileName);
@@ -1598,7 +1998,7 @@ function downloadCompanyReportCsv() {
     ]),
     ["TOTAL", "", "", report.companyFilter, "", formatMinutesClock(report.totalCompanyWorkedMinutes)],
   ];
-  const csv = `﻿${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  const csv = `${CSV_BOM}${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(report.employee.name)}-${slugify(report.companyFilter)}-${report.startDate}-${report.endDate}.csv`;
   downloadBlob(blob, fileName);
@@ -1845,7 +2245,7 @@ async function addPunch(payload, options = { enforceSequence: false }) {
 
   const newPunch = buildPunchRecord(payload);
   state.db.punches.push(newPunch);
-  return persistRecords("punches", [newPunch]);
+  return persistPunches([newPunch]);
 }
 
 function buildPunchRecord(payload) {
@@ -1910,7 +2310,7 @@ async function addExtraPeriod(input) {
   ];
   state.db.punches.push(...records);
   logEvent("info", "extra_period_added", { employeeId: input.employeeId, date: input.date, pairId, minutes: diffMinutes(new Date(startIso), new Date(endIso)) });
-  return persistRecords("punches", records);
+  return persistPunches(records);
 }
 
 // Reversão com trilha de auditoria (Portaria MTP 671/2021): o registro original
@@ -1931,7 +2331,7 @@ async function revertPunch(punchId, reason, actorId) {
     item.revertReason = cleanReason;
   });
   logEvent("info", "punch_reverted", { punchIds: targets.map((item) => item.id), actorId });
-  const synced = await persistRecords("punches", targets);
+  const synced = await persistRevert(targets);
   return { count: targets.length, synced };
 }
 
@@ -1977,56 +2377,10 @@ function normalizeCompanies(value) {
   return Array.from(new Set(entries.map((company) => String(company).trim()).filter(Boolean)));
 }
 
-/**
- * Popula o banco de dados com dados iniciais se estiver vazio.
- * Cria um administrador, 4 colaboradores de exemplo e registros de ponto simulados.
- */
-async function seedInitialData() {
-  if (state.db.users.length > 0 || state.db.punches.length > 0) {
-    return; // O banco de dados já tem dados, não faz nada.
-  }
-  // Só cria o admin inicial se a nuvem respondeu e confirmou que está vazia.
-  // Sem essa trava, uma falha de rede com cache vazio criaria um admin duplicado.
-  if (state.cloudStatus !== "online") {
-    logEvent("warn", "seed_skipped_offline");
-    toast("Sem conexão com o banco de dados. Verifique a internet e recarregue a página.");
-    return;
-  }
-
-  const now = new Date();
-  const adminId = makeId();
-  const adminUser = {
-      id: adminId,
-      name: "Administrador",
-      username: "admin",
-      password: "123456",
-      role: "admin",
-      journeyType: "integral",
-      department: "Gestão",
-      expectedHoursWeekly: [0, 8, 8, 8, 8, 8, 0],
-      isActive: true,
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-  };
-  state.db.users = [normalizeUser(adminUser)];
-  state.db.punches = [];
-  await persistRecords("users", state.db.users);
-}
-
-function restoreSession() {
-  const userId = localStorage.getItem(SESSION_KEY);
-  state.me = userId ? findUserById(userId) : null;
-  if (!state.me) localStorage.removeItem(SESSION_KEY);
-}
-
 function syncSessionUser() {
   if (!state.me) return;
   const freshUser = findUserById(state.me.id);
-  if (!freshUser) {
-    logout();
-    return;
-  }
-  state.me = freshUser;
+  if (freshUser) state.me = freshUser;
 }
 
 function renderStorageBadge() {
@@ -2034,7 +2388,12 @@ function renderStorageBadge() {
   const pending = pendingCount();
   const cloud = state.cloudStatus === "online" ? "nuvem conectada" : state.cloudStatus === "offline" ? "nuvem indisponível" : "verificando nuvem";
   dom.storageBadge.textContent = `${state.db.users.length} usuário(s) • ${activePunches().length} registro(s) • ${cloud}${pending ? ` • ${pending} pendente(s) de sincronização` : ""}`;
-  dom.storageBadge.title = outbox.lastError ? `Última falha de sincronização: ${outbox.lastError}` : "";
+  const rejected = outbox.rejected.length;
+  if (rejected) dom.storageBadge.textContent += ` • ${rejected} recusado(s) pelo servidor`;
+  dom.storageBadge.title = [
+    outbox.lastError ? `Última falha de sincronização: ${outbox.lastError}` : "",
+    rejected ? `Recusados: ${outbox.rejected.slice(-3).map((item) => item.message).join(" | ")}` : "",
+  ].filter(Boolean).join("\n");
   if (dom.storageBadge.dataset) {
     dom.storageBadge.dataset.status = state.cloudStatus;
     dom.storageBadge.dataset.pending = String(pending > 0);
@@ -2053,32 +2412,40 @@ function updateClock() {
   }
 }
 
-async function loadDatabase() {
+// Carrega o que a sessão pode ver: o RLS do banco entrega tudo ao admin e
+// apenas o próprio perfil e as próprias batidas ao colaborador.
+async function loadDatabase(profile) {
   const correlationId = makeId();
   const startedAt = Date.now();
+  const key = `${CACHE_KEY_PREFIX}${profile.id}`;
   try {
     // Duas leituras independentes em paralelo; cada uma pagina internamente.
     const [users, punches] = await Promise.all([
-      apiFetchAll("users", { order: "id.asc", correlationId }),
-      apiFetchAll("punches", { order: "timestamp.asc,id.asc", correlationId }),
+      apiFetchAll("users", { select: USER_COLUMNS.join(","), order: "id.asc", correlationId }),
+      apiFetchAll("punches", { select: PUNCH_COLUMNS.join(","), order: "timestamp.asc,id.asc", correlationId }),
     ]);
     state.cloudStatus = "online";
     logEvent("info", "database_loaded", { correlationId, users: users.length, punches: punches.length, elapsedMs: Date.now() - startedAt });
     const database = mergePendingInto(normalizeDatabase({ users, punches }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(database));
+    writeCache(key, profile, database);
     return database;
   } catch (error) {
+    if (error.code === "session_expired") throw error;
     state.cloudStatus = "offline";
     logEvent("error", "database_load_failed", { correlationId, message: error.message, elapsedMs: Date.now() - startedAt });
     toast("Nuvem indisponível. Exibindo a última cópia salva neste navegador; novas batidas serão sincronizadas depois.");
-    let cached = null;
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      cached = raw ? normalizeDatabase(JSON.parse(raw)) : null;
-    } catch (parseError) {
-      logEvent("error", "local_cache_corrupted", { message: parseError.message });
-    }
-    return mergePendingInto(cached || createEmptyDatabase());
+    const cached = readJson(key);
+    const database = cached && cached.db ? normalizeDatabase(cached.db) : createEmptyDatabase();
+    if (!database.users.some((user) => user.id === profile.id)) database.users.push(profile);
+    return mergePendingInto(database);
+  }
+}
+
+function writeCache(key, profile, database) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ me: profile, db: database }));
+  } catch (error) {
+    logEvent("warn", "local_cache_write_failed", { message: error.message }); // cota cheia não derruba o app
   }
 }
 
@@ -2101,7 +2468,6 @@ function normalizeUser(user) {
     id: String(user.id || makeId()),
     name: String(user.name || "Usuário"),
     username,
-    password: String(user.password || ""),
     role: ["admin", "employee"].includes(user.role) ? user.role : "employee",
     journeyType: ["integral", "meio-periodo"].includes(user.journeyType) ? user.journeyType : "integral",
     department: String(user.department || ""),
@@ -2115,6 +2481,7 @@ function normalizeUser(user) {
     isActive: typeof user.isActive === "boolean" ? user.isActive : true,
     createdAt: String(user.createdAt || user.created_at || nowIso()),
     updatedAt: String(user.updatedAt || user.updated_at || nowIso()),
+    authId: user.authId ? String(user.authId) : null,
   };
 }
 
@@ -2144,7 +2511,7 @@ function createEmptyDatabase() {
 
 function persistDatabase() {
   state.db.updatedAt = nowIso();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state.db));
+  if (state.me) writeCache(cacheKey(), state.me, state.db);
   renderStorageBadge();
 }
 
@@ -2507,11 +2874,14 @@ function describePunchActivity(punch, includeEmployee) {
 function slugify(value) {
   return String(value)
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/\p{M}/gu, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/(^-|-$)/g, "");
 }
+
+// BOM UTF-8 para o Excel abrir acentos corretamente (gerado em tempo de execução).
+const CSV_BOM = String.fromCharCode(0xfeff);
 
 function escapeCsvCell(value) {
   const text = String(value !== null && value !== undefined ? value : "");

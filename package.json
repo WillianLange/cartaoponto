@@ -1,6 +1,8 @@
 {
   "scripts": {
-    "test": "node tests/app.test.js"
+    "test": "node tests/app.test.js",
+    "test:edge": "node --no-warnings supabase/functions/admin-users/index.test.mjs",
+    "test:rls": "bash supabase/tests/rls_test.sh"
   },
   "dependencies": {
     "@supabase/ssr": "^0.10.2",

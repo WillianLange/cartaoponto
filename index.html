@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700&family=Source+Sans+3:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="styles.css?v=7">
+  <link rel="stylesheet" href="styles.css?v=8">
 </head>
 <body>
 
@@ -230,8 +230,8 @@
                   <input type="text" id="employeeUsername" name="username" required autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="input-group">
-                  <label for="employeePassword">Senha (mín. 6 caracteres)</label>
-                  <input type="password" id="employeePassword" name="password" autocomplete="new-password" placeholder="Em branco mantém a atual">
+                  <label for="employeePassword">Senha inicial (mín. 8 caracteres)</label>
+                  <input type="password" id="employeePassword" name="password" autocomplete="new-password" minlength="8" maxlength="72" placeholder="Em branco mantém a atual">
                 </div>
               </div>
               <div class="toolbar">
@@ -368,23 +368,31 @@
       <div id="profileSection" class="section-block hidden">
         <header class="section-header">
           <h2>Meu perfil</h2>
-          <p>Altere seu login e sua senha de acesso.</p>
+          <p>Troque sua senha de acesso. O login é definido pelo administrador.</p>
         </header>
+        <div id="passwordChangeNotice" class="hint-box warning hidden" role="alert">
+          <strong>Troca de senha obrigatória</strong>
+          Por segurança, defina uma nova senha antes de continuar. A senha anterior deixa de valer.
+        </div>
         <form id="profileForm" class="card-form narrow-form">
           <div class="input-group">
             <label for="profileUsername">Login</label>
-            <input type="text" id="profileUsername" name="username" required autocapitalize="none" spellcheck="false">
+            <input type="text" id="profileUsername" name="username" readonly autocomplete="username" autocapitalize="none" spellcheck="false">
           </div>
           <div class="input-group">
             <label for="profileCurrentPassword">Senha atual</label>
             <input type="password" id="profileCurrentPassword" name="currentPassword" required autocomplete="current-password">
           </div>
           <div class="input-group">
-            <label for="profileNewPassword">Nova senha (mín. 6 caracteres)</label>
-            <input type="password" id="profileNewPassword" name="newPassword" required autocomplete="new-password">
+            <label for="profileNewPassword">Nova senha (mín. 8 caracteres)</label>
+            <input type="password" id="profileNewPassword" name="newPassword" required minlength="8" maxlength="72" autocomplete="new-password">
+          </div>
+          <div class="input-group">
+            <label for="profileConfirmPassword">Repita a nova senha</label>
+            <input type="password" id="profileConfirmPassword" name="confirmPassword" required minlength="8" maxlength="72" autocomplete="new-password">
           </div>
           <div class="toolbar">
-            <button type="submit" class="primary-btn">Atualizar acesso</button>
+            <button type="submit" class="primary-btn">Trocar senha</button>
           </div>
         </form>
       </div>
@@ -396,7 +404,7 @@
         </header>
         <div class="hint-box warning">
           <strong>Atenção ao importar</strong>
-          A importação substitui os dados exibidos neste navegador e envia o conteúdo do arquivo para a nuvem.
+          A importação envia para a nuvem as batidas do arquivo que ainda não existem. Batidas já registradas não são alteradas e cadastros de usuários não são importados (contas de acesso são criadas em Colaboradores).
         </div>
         <div class="toolbar top-gap">
           <button id="backupExportButton" class="primary-btn" type="button">Exportar backup (JSON)</button>
@@ -409,6 +417,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=7"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>

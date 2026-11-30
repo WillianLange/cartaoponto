@@ -14,7 +14,7 @@ const source = fs.readFileSync(appPath, "utf8")
   revertPunch, getNextExpectedPunch, getPunchesForDay, apiFetchAll, apiRequest, flushOutbox,
   pendingCount, renderPunchTable, summarizeDay, authState, loadOutbox, signIn, refreshSession,
   getAccessToken, mustChangePassword, loginToEmail, purgeLegacyStorage, adoptLegacyOutbox, persistRevert,
-  mergePendingInto, normalizeDatabase, normalizeUser, persistPunches,
+  mergePendingInto, normalizeDatabase, normalizeUser, persistPunches, reportCsvText, companyReportCsvText, escapeCsvCell,
 };
 `);
 
@@ -275,6 +275,37 @@ async function run() {
   assert.equal(posted.headers.Prefer, "resolution=ignore-duplicates,return=minimal", "inserção idempotente sem exigir UPDATE (RLS do colaborador)");
   assert.equal(posted.headers.Authorization, "Bearer tok-admin", "requisição autenticada com o token da sessão");
   assert.ok(!("receivedAt" in posted.body[0]), "carimbo do servidor não é enviado pelo cliente");
+
+  // ===== CSV: saldo legível no Excel e proteção contra injeção de fórmula =====
+  const csvCells = (csv) => csv.replace(new RegExp(`^${String.fromCharCode(0xfeff)}`), "").split("\r\n").map((line) => line.split(";"));
+  const formulaStart = /^"?[=+\-@\t\r\n]/;
+  state.db.punches = [
+    ...regularDay("2026-08-17", "=HYPERLINK(\"http://x\")", "16:00").map((p) => ({ ...p, notes: "+cmd|' /C calc'!A0" })),
+  ];
+  employee.companies.push("=HYPERLINK(\"http://x\")");
+  state.report = buildReport(employee, "2026-08-17", "2026-08-17");
+  let cells = csvCells(app.reportCsvText());
+  const saldo = cells.find((row) => row[0].startsWith("Saldo Líquido"));
+  assert.equal(saldo[1], `${String.fromCharCode(0x2212)}01:00`, "saldo negativo com sinal tipográfico, sem virar fórmula");
+  assert.equal(saldo[2], "Colaborador DEVEDOR (saldo negativo)", "situação em coluna própria");
+  const risky = cells.flat().filter((cell) => cell !== "-" && formulaStart.test(cell));
+  assert.deepEqual(risky, [], "nenhuma célula começa com caractere de fórmula");
+  assert.ok(cells.flat().includes(`"'=HYPERLINK(""http://x"")"`), "empresa iniciada por = vira texto");
+
+  state.db.punches = regularDay("2026-08-17", "Empresa A", "18:30");
+  state.report = buildReport(employee, "2026-08-17", "2026-08-17");
+  cells = csvCells(app.reportCsvText());
+  const saldoPositivo = cells.find((row) => row[0].startsWith("Saldo Líquido"));
+  assert.equal(saldoPositivo[1], "01:30", "saldo positivo sem sinal");
+  assert.equal(saldoPositivo[2], "Colaborador CREDOR (saldo positivo)");
+
+  state.db.punches = regularDay("2026-08-17", "=HYPERLINK(\"http://x\")");
+  state.report = buildReport(employee, "2026-08-17", "2026-08-17", "=HYPERLINK(\"http://x\")");
+  assert.deepEqual(csvCells(app.companyReportCsvText()).flat().filter((cell) => cell !== "-" && formulaStart.test(cell)), [], "relatório por empresa também protegido");
+  assert.equal(app.escapeCsvCell("-"), "-", "traço das células vazias continua igual");
+  assert.equal(app.escapeCsvCell("@SUM(A1)"), "'@SUM(A1)");
+  employee.companies.pop();
+  state.report = null;
 
   // ===== Fase 2: autenticação =====
   assert.equal(app.loginToEmail("  WLange "), "wlange@ponto.inovasolucoes.app", "login vira e-mail técnico");

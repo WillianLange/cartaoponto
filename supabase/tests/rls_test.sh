@@ -45,8 +45,8 @@ echo "== contas"
 expect_eq "3 contas ativas vinculadas (admin duplicado desativado)" "$(db "select count(*) from public.users where \"isActive\" and \"authId\" is not null")" "3"
 expect_eq "admin duplicado inativo e sem conta" "$(db "select \"isActive\"::text || coalesce(\"authId\"::text,'-') from public.users where id='6aa0678f-55d1-4ca5-aefc-cc55b3b18c90'")" "false-"
 expect_eq "coluna password removida" "$(db "select count(*) from information_schema.columns where table_name='users' and column_name='password'")" "0"
-expect_eq "senha do admin mantido = senha que funcionava no login" \
-  "$(db "select encrypted_password = extensions.crypt('123456', encrypted_password) from auth.users a join public.users u on u.\"authId\"=a.id where u.id='admin-id-primario'")" "t"
+expect_eq "admin mantido conserva a própria senha" \
+  "$(db "select encrypted_password = extensions.crypt('senhaAdm1', encrypted_password) from auth.users a join public.users u on u.\"authId\"=a.id where u.id='admin-id-primario'")" "t"
 expect_eq "senha do colaborador preservada (bcrypt)" \
   "$(db "select encrypted_password = extensions.crypt('senhaAna1', encrypted_password) and encrypted_password like '\$2a\$10\$%' from auth.users where email='ana@ponto.inovasolucoes.app'")" "t"
 expect_eq "troca de senha obrigatória marcada" "$(db "select count(*) from auth.users where (raw_app_meta_data->>'must_change_password')::boolean")" "3"

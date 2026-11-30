@@ -1,5 +1,5 @@
 {
-  "name": "Inova Soluções - Cartão Ponto",
+  "name": "Inova Soluções | Cartão Ponto",
   "short_name": "Inova Ponto",
   "description": "Portal do colaborador para registro e consulta de cartão ponto.",
   "lang": "pt-BR",
@@ -7,8 +7,8 @@
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#f3f7f9",
-  "theme_color": "#173646",
+  "background_color": "#F3F6F8",
+  "theme_color": "#14234B",
   "icons": [
     {
       "src": "./icons/icon-192.png",

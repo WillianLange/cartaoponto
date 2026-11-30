@@ -1,11 +1,13 @@
-const CACHE_NAME = "inova-ponto-pwa-v6"; // Mudança de versão obriga a baixar o código novo
+const CACHE_NAME = "inova-ponto-pwa-v7"; // Mudança de versão obriga a baixar o código novo
 const APP_ASSETS = [
   "./",
   "./index.html",
-  "./styles.css",
-  "./app.js?v=6",
+  "./styles.css?v=7",
+  "./app.js?v=7",
   "./manifest.webmanifest",
-  "./logo-inova-white.png",
+  "./brand/inova-logo.png",
+  "./brand/inova-simbolo.png",
+  "./icons/favicon.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/apple-touch-icon.png"
@@ -13,7 +15,11 @@ const APP_ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS))
+    // Cada arquivo é armazenado de forma independente: um arquivo ausente
+    // não impede a instalação do app nem o cache dos demais.
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(APP_ASSETS.map((asset) => cache.add(asset)))
+    )
   );
   self.skipWaiting();
 });

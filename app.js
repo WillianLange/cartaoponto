@@ -1908,16 +1908,8 @@ function importBackup(event) {
   reader.readAsText(file, "utf-8");
 }
 
-function downloadReportCsv() {
-  if (!state.report) {
-    toast("Gere um relatório antes de exportar.");
-    return;
-  }
-  if (state.report.companyFilter) {
-    downloadCompanyReportCsv();
-    return;
-  }
-
+// Conteúdo do CSV do espelho geral (separado do download para ser testável).
+function reportCsvText() {
   const netInfo = describeNetBalance(state.report.netBalanceMinutes);
   const rows = [
     ["Relatório de Cartão Ponto (Espelho de Ponto)"],
@@ -1934,7 +1926,7 @@ function downloadReportCsv() {
     ["Total de Horas Extras - Domingo/Feriado (enquadramento conforme CCT; CLT: 100%)", formatMinutesClock(state.report.totalOvertimeSundayHolidayMinutes)],
     ["Total de Horas Extras (geral)", formatMinutesClock(state.report.totalOvertimeMinutes)],
     ["Total de Horas em Déficit (atrasos, faltas e saídas antecipadas)", formatMinutesClock(state.report.totalMissingMinutes)],
-    ["Saldo Líquido (Banco de Horas) = Extras - Déficit", `${formatMinutesSigned(state.report.netBalanceMinutes)} (${netInfo.label})`],
+    ["Saldo Líquido (Banco de Horas) = Extras - Déficit", csvSignedClock(state.report.netBalanceMinutes), netInfo.label],
     [],
     [`Tolerância Art. 58, §1º da CLT aplicada em ${state.report.toleranceDays} dia(s): variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos na jornada regular não computadas como extra nem déficit.`],
     [`Extras lançadas pelo administrador no período: ${formatMinutesClock(state.report.totalExtraLaunchedMinutes)} (computadas integralmente, sem tolerância).`],
@@ -1968,14 +1960,26 @@ function downloadReportCsv() {
     ],
   ];
 
-  const csv = `${CSV_BOM}${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  return rowsToCsv(rows);
+}
+
+function downloadReportCsv() {
+  if (!state.report) {
+    toast("Gere um relatório antes de exportar.");
+    return;
+  }
+  if (state.report.companyFilter) {
+    downloadCompanyReportCsv();
+    return;
+  }
+  const csv = reportCsvText();
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(state.report.employee.name)}-${state.report.startDate}-${state.report.endDate}.csv`;
   downloadBlob(blob, fileName);
   toast("Relatório exportado em CSV.");
 }
 
-function downloadCompanyReportCsv() {
+function companyReportCsvText() {
   const report = state.report;
   const activeDays = report.days.filter((day) => day.companyWorkedMinutes > 0);
   const rows = [
@@ -1998,7 +2002,12 @@ function downloadCompanyReportCsv() {
     ]),
     ["TOTAL", "", "", report.companyFilter, "", formatMinutesClock(report.totalCompanyWorkedMinutes)],
   ];
-  const csv = `${CSV_BOM}${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+  return rowsToCsv(rows);
+}
+
+function downloadCompanyReportCsv() {
+  const report = state.report;
+  const csv = companyReportCsvText();
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
   const fileName = `relatorio-${slugify(report.employee.name)}-${slugify(report.companyFilter)}-${report.startDate}-${report.endDate}.csv`;
   downloadBlob(blob, fileName);
@@ -2882,9 +2891,25 @@ function slugify(value) {
 
 // BOM UTF-8 para o Excel abrir acentos corretamente (gerado em tempo de execução).
 const CSV_BOM = String.fromCharCode(0xfeff);
+// Sinal de menos tipográfico: o Excel o trata como texto, então o saldo negativo
+// aparece como "−05:29" em vez de virar fórmula (#NOME?).
+const CSV_MINUS = String.fromCharCode(0x2212);
 
+function csvSignedClock(totalMinutes) {
+  const value = Math.round(totalMinutes || 0);
+  return `${value < 0 ? CSV_MINUS : ""}${formatMinutesClock(Math.abs(value))}`;
+}
+
+function rowsToCsv(rows) {
+  return `${CSV_BOM}${rows.map((row) => row.map(escapeCsvCell).join(";")).join("\r\n")}`;
+}
+
+// Proteção contra injeção de fórmula: célula que começa com = + - @ tab ou
+// quebra de linha é gravada como texto (apóstrofo na frente). O traço isolado
+// das células vazias ("-") continua igual.
 function escapeCsvCell(value) {
-  const text = String(value !== null && value !== undefined ? value : "");
+  let text = String(value !== null && value !== undefined ? value : "");
+  if (text !== "-" && /^[=+\-@\t\r\n]/.test(text)) text = `'${text}`;
   return /[;"\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 

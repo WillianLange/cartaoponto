@@ -342,6 +342,8 @@ const dom = {
   sessionRole: document.getElementById("sessionRole"),
   sessionName: document.getElementById("sessionName"),
   clockBadge: document.getElementById("clockBadge"),
+  authClock: document.getElementById("authClock"),
+  authDate: document.getElementById("authDate"),
   storageBadge: document.getElementById("storageBadge"),
   navButtons: Array.from(document.querySelectorAll("[data-section]")),
   sections: Array.from(document.querySelectorAll(".section-block")),
@@ -405,7 +407,6 @@ async function bootstrap() {
     renderPunchTypeOptions();
     setInitialDates();
     restoreSession();
-    injectStyles();
     updateClock();
     renderStorageBadge();
     setInterval(updateClock, 1000);
@@ -553,7 +554,7 @@ function buildAdminMetrics() {
   });
 
   return [
-    { label: "Colaboradores", value: String(employees.length), detail: employees.length ? "Equipe cadastrada neste navegador" : "Nenhum colaborador cadastrado" },
+    { label: "Colaboradores", value: String(employees.length), detail: employees.length ? "Colaboradores ativos" : "Cadastre o primeiro colaborador em Colaboradores" },
     { label: "Horas na semana", value: formatMinutesClock(weekWorked), detail: `${formatDate(weekRange.start)} a ${formatDate(weekRange.end)}` },
     { label: "Horas no mês", value: formatMinutesClock(monthWorked), detail: monthLabel(monthRange.start) },
     { label: "Saldo do mês", value: formatMinutesSigned(monthExtra - monthMissing), detail: `Extras ${formatMinutesClock(monthExtra)} • Déficit ${formatMinutesClock(monthMissing)}` },
@@ -776,7 +777,7 @@ function populateReportCompanySelector(employeeId, selectedCompany = "") {
   const employee = findUserById(employeeId);
   const companies = getReportCompanies(employeeId);
 
-  dom.reportCompany.innerHTML = '<option value="">Geral — todas as empresas</option>'
+  dom.reportCompany.innerHTML = '<option value="">Geral (todas as empresas)</option>'
     + companies.map((company) => `<option value="${escapeHtml(company)}">${escapeHtml(company)}</option>`).join("");
   dom.reportCompany.value = companies.includes(selectedCompany) ? selectedCompany : "";
   dom.reportCompany.disabled = !employee;
@@ -825,8 +826,16 @@ function renderPunchSection() {
 
   const allowedValues = expectedPunchesList.map(p => p.value);
   dom.punchButtons.forEach((button) => {
+    const donePunch = regularPunches.find((punch) => punch.punchType === button.dataset.type);
+    const caption = button.querySelector("span");
     button.style.display = allowedValues.includes(button.dataset.type) ? "" : "none";
     button.disabled = !isToday || !nextPunch || button.dataset.type !== nextPunch.value;
+    button.classList.toggle("is-done", Boolean(donePunch));
+    if (caption) {
+      caption.textContent = donePunch
+        ? `Registrada às ${formatTime(new Date(donePunch.timestamp))}`
+        : (button.disabled ? "Aguardando" : "Registrar agora");
+    }
   });
   dom.punchObservationInput.disabled = !isToday || !nextPunch;
 
@@ -929,10 +938,10 @@ function renderReportFromState() {
     <div class="metric-grid">
       <article class="metric"><span class="metric-label">Previsto</span><strong>${formatMinutesClock(state.report.expectedMinutes)}</strong></article>
       <article class="metric"><span class="metric-label">Trabalhado</span><strong>${formatMinutesClock(state.report.totalWorkedMinutes)}</strong></article>
-      <article class="metric"><span class="metric-label">Extras — Dia Útil</span><strong>${formatMinutesClock(state.report.totalOvertimeWeekdayMinutes)}</strong><p>Enquadramento padrão (ex.: 50%)</p></article>
-      <article class="metric"><span class="metric-label">Extras — Dom/Feriado</span><strong>${formatMinutesClock(state.report.totalOvertimeSundayHolidayMinutes)}</strong><p>Enquadramento conforme CCT (CLT: 100%)</p></article>
+      <article class="metric"><span class="metric-label">Extras em dia útil</span><strong>${formatMinutesClock(state.report.totalOvertimeWeekdayMinutes)}</strong><p>Enquadramento padrão (ex.: 50%)</p></article>
+      <article class="metric"><span class="metric-label">Extras em domingo e feriado</span><strong>${formatMinutesClock(state.report.totalOvertimeSundayHolidayMinutes)}</strong><p>Enquadramento conforme CCT (CLT: 100%)</p></article>
       <article class="metric"><span class="metric-label">Déficit</span><strong>${formatMinutesClock(state.report.totalMissingMinutes)}</strong><p>Atrasos, faltas e saídas antecipadas</p></article>
-      <article class="metric"><span class="metric-label">Saldo Líquido (Banco de Horas)</span><strong>${formatMinutesSigned(state.report.netBalanceMinutes)}</strong><p>${netInfo.label}</p></article>
+      <article class="metric"><span class="metric-label">Saldo líquido (banco de horas)</span><strong>${formatMinutesSigned(state.report.netBalanceMinutes)}</strong><p>${netInfo.label}</p></article>
     </div>
     <div class="hint-box top-gap">
       <strong>Tolerância legal aplicada</strong>
@@ -1000,7 +1009,7 @@ function renderReportFromState() {
           </tr>
           <tr class="report-totals">
             <td colspan="9"><strong>SALDO LÍQUIDO (BANCO DE HORAS)</strong></td>
-            <td colspan="5"><strong>${formatMinutesSigned(state.report.netBalanceMinutes)} — ${describeNetBalance(state.report.netBalanceMinutes).label}</strong></td>
+            <td colspan="5"><strong>${formatMinutesSigned(state.report.netBalanceMinutes)} (${describeNetBalance(state.report.netBalanceMinutes).label})</strong></td>
           </tr>
         </tfoot>
       </table>
@@ -1097,7 +1106,7 @@ function renderPunchTable(container, punches, allowDelete) {
                 </div>
               </td>
               <td>${formatPunchSource(punch.source)}</td>
-              ${allowDelete ? `<td>${reverted ? '<span class="tag">Revertido</span>' : `<button class="small-btn small-danger" type="button" data-delete-punch="${escapeHtml(punch.id)}">${isExtraPunch(punch) ? "Reverter período" : "Reverter"}</button>`}</td>` : ""}
+              ${allowDelete ? `<td>${reverted ? '<span class="tag">Revertido</span>' : `<button class="small-btn small-danger" type="button" data-delete-punch="${escapeHtml(punch.id)}">Reverter</button>`}</td>` : ""}
             </tr>
           `;
           }).join("")}
@@ -2026,13 +2035,22 @@ function renderStorageBadge() {
   const cloud = state.cloudStatus === "online" ? "nuvem conectada" : state.cloudStatus === "offline" ? "nuvem indisponível" : "verificando nuvem";
   dom.storageBadge.textContent = `${state.db.users.length} usuário(s) • ${activePunches().length} registro(s) • ${cloud}${pending ? ` • ${pending} pendente(s) de sincronização` : ""}`;
   dom.storageBadge.title = outbox.lastError ? `Última falha de sincronização: ${outbox.lastError}` : "";
+  if (dom.storageBadge.dataset) {
+    dom.storageBadge.dataset.status = state.cloudStatus;
+    dom.storageBadge.dataset.pending = String(pending > 0);
+  }
 }
 
 function updateClock() {
-  dom.clockBadge.textContent = new Date().toLocaleString("pt-BR", {
-    dateStyle: "short",
-    timeStyle: "medium",
-  });
+  const now = new Date();
+  dom.clockBadge.textContent = now.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "medium" });
+  if (dom.authClock) {
+    dom.authClock.textContent = now.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    dom.authClock.setAttribute("datetime", now.toISOString());
+  }
+  if (dom.authDate) {
+    dom.authDate.textContent = now.toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  }
 }
 
 async function loadDatabase() {
@@ -2321,8 +2339,10 @@ function printReport() {
 <style>
   * { box-sizing: border-box; }
   body { font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #111; margin: 24px; }
-  h1 { font-size: 16px; margin: 0 0 2px; }
-  h2 { font-size: 12px; margin: 0 0 14px; font-weight: normal; color: #444; }
+  h1 { font-size: 16px; margin: 0 0 2px; color: #14234b; }
+  h2 { font-size: 11px; margin: 0; font-weight: normal; color: #444; }
+  .doc-head { display: flex; align-items: center; gap: 18px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 2px solid #14234b; }
+  .doc-logo { height: 46px; width: auto; }
   .header-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 24px; margin-bottom: 14px; }
   .header-grid span { display: block; }
   .header-grid strong { font-size: 12px; }
@@ -2343,8 +2363,13 @@ function printReport() {
 </style>
 </head>
 <body>
-  <h1>Espelho de Cartão Ponto</h1>
-  <h2>Fechamento de período para conferência e contabilidade — apuração exclusivamente em carga horária (HH:MM)</h2>
+  <header class="doc-head">
+    <img src="${brandLogoUrl()}" alt="Inova Soluções" class="doc-logo">
+    <div>
+      <h1>Espelho de Cartão Ponto</h1>
+      <h2>Fechamento de período para conferência e contabilidade. Apuração exclusivamente em carga horária (HH:MM).</h2>
+    </div>
+  </header>
 
   <div class="header-grid">
     <span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span>
@@ -2382,12 +2407,12 @@ function printReport() {
       <div><span>Total de Horas Previstas</span><strong>${formatMinutesClock(report.expectedMinutes)}</strong></div>
       <div><span>Total de Horas Trabalhadas</span><strong>${formatMinutesClock(report.totalWorkedMinutes)}</strong></div>
       <div><span>Total de Horas em Déficit</span><strong>${formatMinutesClock(report.totalMissingMinutes)}</strong></div>
-      <div><span>Extras — Dia Útil (enquadramento padrão, ex.: 50%)</span><strong>${formatMinutesClock(report.totalOvertimeWeekdayMinutes)}</strong></div>
-      <div><span>Extras — Domingo/Feriado (conforme CCT; CLT: 100%)</span><strong>${formatMinutesClock(report.totalOvertimeSundayHolidayMinutes)}</strong></div>
+      <div><span>Extras em dia útil (enquadramento padrão, ex.: 50%)</span><strong>${formatMinutesClock(report.totalOvertimeWeekdayMinutes)}</strong></div>
+      <div><span>Extras em domingo e feriado (conforme CCT; CLT: 100%)</span><strong>${formatMinutesClock(report.totalOvertimeSundayHolidayMinutes)}</strong></div>
       <div><span>Total de Horas Extras (geral)</span><strong>${formatMinutesClock(report.totalOvertimeMinutes)}</strong></div>
     </div>
     <div class="net">
-      <strong>Saldo Líquido (Banco de Horas):</strong> ${formatMinutesSigned(report.netBalanceMinutes)} — ${netInfo.label}
+      <strong>Saldo líquido (banco de horas):</strong> ${formatMinutesSigned(report.netBalanceMinutes)} (${netInfo.label})
     </div>
   </div>
 
@@ -2435,9 +2460,9 @@ function printCompanyReport() {
   const html = `<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8"><title>Horas por Empresa - ${escapeHtml(report.employee.name)}</title>
 <style>
-*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111;margin:24px}h1{font-size:16px;margin:0 0 3px}h2{font-size:12px;margin:0 0 14px;font-weight:normal;color:#444}.header{display:grid;grid-template-columns:1fr 1fr;gap:5px 24px;margin-bottom:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:5px;text-align:center}th,tfoot td{background:#eee;font-weight:bold}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:48px}.signatures div{border-top:1px solid #111;text-align:center;padding-top:4px}@media print{body{margin:8mm}}
+*{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111;margin:24px}h1{font-size:16px;margin:0 0 3px;color:#14234b}h2{font-size:11px;margin:0;font-weight:normal;color:#444}.doc-head{display:flex;align-items:center;gap:18px;padding-bottom:12px;margin-bottom:14px;border-bottom:2px solid #14234b}.doc-logo{height:46px;width:auto}.header{display:grid;grid-template-columns:1fr 1fr;gap:5px 24px;margin-bottom:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:5px;text-align:center}th,tfoot td{background:#eee;font-weight:bold}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:48px}.signatures div{border-top:1px solid #111;text-align:center;padding-top:4px}@media print{body{margin:8mm}}
 </style></head><body>
-<h1>Relatório de Horas por Empresa</h1><h2>Tempo efetivamente trabalhado na empresa selecionada</h2>
+<header class="doc-head"><img src="${brandLogoUrl()}" alt="Inova Soluções" class="doc-logo"><div><h1>Relatório de Horas por Empresa</h1><h2>Tempo efetivamente trabalhado na empresa selecionada</h2></div></header>
 <div class="header"><span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span><span><strong>Setor:</strong> ${escapeHtml(report.employee.department || "Não informado")}</span><span><strong>Empresa:</strong> ${escapeHtml(report.companyFilter)}</span><span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span><span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span></div>
 <table><thead><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Empresa</th><th>Períodos trabalhados</th><th>Horas</th></tr></thead><tbody>${rows || '<tr><td colspan="6">Nenhuma hora encontrada.</td></tr>'}</tbody><tfoot><tr><td colspan="5">TOTAL NA EMPRESA</td><td>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</td></tr></tfoot></table>
 <div class="signatures"><div>Assinatura do Colaborador</div><div>Assinatura do Empregador / Responsável</div></div>
@@ -2450,6 +2475,27 @@ function printCompanyReport() {
   printWindow.document.open();
   printWindow.document.write(html);
   printWindow.document.close();
+}
+
+// A janela de impressão é um documento em branco: a logo vai embutida (data URL)
+// a partir da imagem já carregada na barra lateral, sem depender de rede.
+let cachedBrandLogo = "";
+function brandLogoUrl() {
+  if (cachedBrandLogo) return cachedBrandLogo;
+  const source = document.querySelector(".sidebar-logo");
+  try {
+    if (source && source.complete && source.naturalWidth) {
+      const canvas = document.createElement("canvas");
+      canvas.width = source.naturalWidth;
+      canvas.height = source.naturalHeight;
+      canvas.getContext("2d").drawImage(source, 0, 0);
+      cachedBrandLogo = canvas.toDataURL("image/png");
+      return cachedBrandLogo;
+    }
+  } catch (error) {
+    logEvent("warn", "brand_logo_embed_failed", { message: error.message });
+  }
+  return new URL("brand/inova-logo.png", window.location.href).href;
 }
 
 function describePunchActivity(punch, includeEmployee) {
@@ -2561,20 +2607,4 @@ function toast(message) {
   dom.toast.classList.remove("hidden");
   clearTimeout(toast.timer);
   toast.timer = window.setTimeout(() => dom.toast.classList.add("hidden"), 3200);
-}
-
-function injectStyles() {
-  const style = document.createElement("style");
-  style.textContent = `
-    .day-status-complete td { background-color: #e9f7ec; }
-    .day-status-incomplete td { background-color: #fff9e6; }
-    .day-status-missing td { background-color: #fdecea; }
-    .highlight-panel .metric strong { color: #212529; }
-    .report-totals td { background-color: #eef1f6; border-top: 2px solid #8a94a6; }
-    .tolerance-mark { color: #6b4de6; font-weight: bold; cursor: help; }
-    .punch-reverted td { opacity: 0.55; text-decoration: line-through; }
-    .punch-reverted td .muted-inline, .punch-reverted td .tag { text-decoration: none; display: block; }
-    .tag-extra { background-color: #fff1d6; color: #8a5a00; }
-  `;
-  document.head.appendChild(style);
 }

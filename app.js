@@ -30,6 +30,13 @@ const LEGACY_KEYS = { db: "inova-ponto-browser-db-v2", session: "inova-ponto-bro
 
 const USER_COLUMNS = ["id", "name", "username", "role", "journeyType", "department", "workSchedule", "expectedHoursWeekly", "isActive", "createdAt", "updatedAt", "companies", "authId"];
 const PUNCH_COLUMNS = ["id", "employeeId", "punchType", "timestamp", "source", "notes", "createdAt", "company", "pairId", "revertedAt", "revertedBy", "revertReason"];
+const SCHEDULE_COLUMNS = ["id", "employeeId", "validFrom", "expectedHoursWeekly", "workSchedule", "reason", "createdAt", "createdBy"];
+const CLOSING_COLUMNS = ["id", "period", "mode", "closedAt", "closedBy", "reopenedAt", "reopenedBy", "reopenReason"];
+const SNAPSHOT_COLUMNS = ["closingId", "employeeId", "report", "createdAt"];
+const LEAVE_COLUMNS = ["id", "startDate", "endDate", "description", "createdAt", "createdBy", "revokedAt", "revokedBy", "revokeReason"];
+// Versão inicial de jornada criada na migração: vale "desde sempre".
+const SCHEDULE_ORIGIN = "2000-01-01";
+const SNAPSHOT_VERSION = 1;
 
 class ApiError extends Error {
   constructor(message, status, retryable, code = "") {
@@ -287,6 +294,47 @@ async function apiRevertPunch(id, reason, options = {}) {
     headers: { Prefer: "return=representation" },
     body: JSON.stringify({ revertedAt: nowIso(), revertReason: reason }),
     ...options,
+  });
+  const rows = await response.json();
+  return Array.isArray(rows) ? rows[0] || null : null;
+}
+
+// Funções do banco (fechamento de período). Sem retry automático: uma repetição
+// após timeout poderia esbarrar no próprio fechamento já gravado.
+async function apiRpc(name, args, options = {}) {
+  const response = await apiRequest(`rpc/${name}`, { method: "POST", body: JSON.stringify(args), retries: 0, timeoutMs: 15000, ...options });
+  return response.json();
+}
+
+// Nova versão de jornada (somente admin; o servidor define autor e horário).
+async function apiInsertSchedule(record) {
+  const response = await apiRequest("work_schedules", {
+    method: "POST",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify([pickColumns(record, ["employeeId", "validFrom", "expectedHoursWeekly", "workSchedule", "reason"])]),
+    retries: 0,
+  });
+  const rows = await response.json();
+  return Array.isArray(rows) ? rows[0] : rows;
+}
+
+async function apiInsertLeave(record) {
+  const response = await apiRequest("collective_leaves", {
+    method: "POST",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify([pickColumns(record, ["startDate", "endDate", "description"])]),
+    retries: 0,
+  });
+  const rows = await response.json();
+  return Array.isArray(rows) ? rows[0] : rows;
+}
+
+async function apiRevokeLeave(id, reason) {
+  const response = await apiRequest(`collective_leaves?id=eq.${encodeURIComponent(id)}&revokedAt=is.null&select=${LEAVE_COLUMNS.join(",")}`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ revokedAt: nowIso(), revokeReason: reason }),
+    retries: 0,
   });
   const rows = await response.json();
   return Array.isArray(rows) ? rows[0] || null : null;
@@ -608,6 +656,152 @@ function getExpectedPunches(journeyType) {
   return PUNCH_TYPES;
 }
 
+// --- JORNADA COM VIGÊNCIA ---
+// Cada alteração de carga horária é uma versão com data de início. O dia é
+// apurado com a versão vigente naquela data, então mudar a jornada hoje não
+// altera o previsto de meses anteriores.
+function defaultWeeklyHours(employee) {
+  if (Array.isArray(employee.expectedHoursWeekly) && employee.expectedHoursWeekly.length === 7) return employee.expectedHoursWeekly;
+  const daily = employee.expectedHours || (employee.journeyType === "meio-periodo" ? 4 : 8);
+  return [0, daily, daily, daily, daily, daily, 0];
+}
+
+function schedulesOf(employeeId) {
+  return (state.db.schedules || [])
+    .filter((item) => item.employeeId === employeeId)
+    .sort((a, b) => a.validFrom.localeCompare(b.validFrom) || a.createdAt.localeCompare(b.createdAt));
+}
+
+// Versão vigente na data (na mesma data, a mais recente prevalece). Sem histórico,
+// usa o cadastro (perfis criados antes da v8.2 ou cópia local antiga).
+function scheduleFor(employee, dateKey) {
+  const versions = schedulesOf(employee.id);
+  let current = null;
+  for (const version of versions) {
+    if (version.validFrom <= dateKey) current = version;
+    else break;
+  }
+  if (current) return current;
+  return { employeeId: employee.id, validFrom: SCHEDULE_ORIGIN, expectedHoursWeekly: defaultWeeklyHours(employee), workSchedule: employee.workSchedule || "", reason: "", createdAt: "", createdBy: null, legacy: true };
+}
+
+function latestSchedule(employee) {
+  const versions = schedulesOf(employee.id);
+  return versions.length ? versions[versions.length - 1] : scheduleFor(employee, SCHEDULE_ORIGIN);
+}
+
+function describeCurrentSchedule(employee) {
+  const today = todayKey();
+  const current = scheduleFor(employee, today);
+  const next = schedulesOf(employee.id).find((version) => version.validFrom > today);
+  const total = `${formatMinutesClock(weeklyMinutes(current.expectedHoursWeekly))} semanais`;
+  const base = current.workSchedule ? `${current.workSchedule} (${total})` : total;
+  return next ? `${base}. Nova jornada a partir de ${formatDate(next.validFrom)}` : base;
+}
+
+function weeklyMinutes(hours) {
+  return Math.round(hours.reduce((total, value) => total + (Number(value) || 0), 0) * 60);
+}
+
+function sameWeeklyHours(a, b) {
+  return a.length === b.length && a.every((value, index) => Math.abs(Number(value) - Number(b[index])) < 0.001);
+}
+
+// --- FÉRIAS COLETIVAS ---
+// Períodos lançados pelo admin para toda a equipe: carga prevista zero.
+function leaveFor(dateKey) {
+  return (state.db.leaves || []).find((item) => !item.revokedAt && item.startDate <= dateKey && item.endDate >= dateKey) || null;
+}
+
+function dayTypeLabel(day, workLabel = "Dia de trabalho") {
+  return day.holidayName || day.leaveName || (day.isWorkDay ? workLabel : "Folga");
+}
+
+// --- FECHAMENTO DE PERÍODO ---
+// Mês fechado: o banco recusa batidas, reversões e novas vigências nele, e o
+// espelho é exibido a partir do retrato gravado no fechamento.
+function monthKeyOf(dateKey) {
+  return `${String(dateKey).slice(0, 7)}-01`;
+}
+
+function monthLabelShort(periodKey) {
+  return `${periodKey.slice(5, 7)}/${periodKey.slice(0, 4)}`;
+}
+
+function activeClosingFor(dateKey) {
+  const period = monthKeyOf(dateKey);
+  return (state.db.closings || []).find((item) => item.period === period && !item.reopenedAt) || null;
+}
+
+function isDateClosed(dateKey) {
+  return Boolean(activeClosingFor(dateKey));
+}
+
+function assertDateOpen(dateKey) {
+  if (isDateClosed(dateKey)) {
+    throw new Error(`O período ${monthLabelShort(monthKeyOf(dateKey))} está fechado. Para alterar, reabra o fechamento em Relatórios.`);
+  }
+}
+
+function lastClosedDay() {
+  const periods = (state.db.closings || []).filter((item) => !item.reopenedAt).map((item) => item.period).sort();
+  if (!periods.length) return null;
+  const last = parseDateKey(periods[periods.length - 1]);
+  return toDateKeyLocal(new Date(last.getFullYear(), last.getMonth() + 1, 0, 12));
+}
+
+function snapshotFor(employeeId, closing) {
+  if (!closing) return null;
+  const found = (state.db.snapshots || []).find((item) => item.closingId === closing.id && item.employeeId === employeeId);
+  return found && found.report && Array.isArray(found.report.days) ? found.report : null;
+}
+
+function monthRangeOf(periodKey) {
+  const start = parseDateKey(periodKey);
+  return { start: periodKey, end: toDateKeyLocal(new Date(start.getFullYear(), start.getMonth() + 1, 0, 12)) };
+}
+
+// Retrato do mês, calculado sempre dos registros (nunca de outro retrato).
+function buildPeriodSnapshot(employee, periodKey) {
+  const { start, end } = monthRangeOf(periodKey);
+  const grouped = groupPunchesByDay(getPunchesForRange(employee.id, start, end));
+  return {
+    version: SNAPSHOT_VERSION,
+    period: periodKey,
+    employeeId: employee.id,
+    generatedAt: nowIso(),
+    days: enumerateDates(start, end).map((dateKey) => summarizeDay(employee, dateKey, grouped.get(dateKey) || [])),
+  };
+}
+
+// Quem entra no retrato: colaboradores ativos e quem tem batida no mês.
+function employeesForPeriod(periodKey) {
+  const { start, end } = monthRangeOf(periodKey);
+  const withPunches = new Set(activePunches()
+    .filter((punch) => { const day = toDateKeyLocal(new Date(punch.timestamp)); return day >= start && day <= end; })
+    .map((punch) => punch.employeeId));
+  return state.db.users.filter((user) => user.role === "employee" && (user.isActive || withPunches.has(user.id)));
+}
+
+function describeClosing(closing) {
+  const when = closing.closedAt ? formatDateTime(closing.closedAt) : "-";
+  return closing.mode === "auto"
+    ? `Fechado automaticamente em ${when}`
+    : `Fechado em ${when} por ${describeUser(closing.closedBy)}`;
+}
+
+// Texto de situação para relatórios que incluem meses fechados.
+function describeReportClosure(startDate, endDate) {
+  const notes = [];
+  for (let period = monthKeyOf(startDate); period <= monthKeyOf(endDate); ) {
+    const closing = activeClosingFor(period);
+    if (closing) notes.push(`${monthLabelShort(period)}: ${describeClosing(closing)}`);
+    const date = parseDateKey(period);
+    period = toDateKeyLocal(new Date(date.getFullYear(), date.getMonth() + 1, 1, 12));
+  }
+  return notes.join(" | ");
+}
+
 // --- PARÂMETROS DE APURAÇÃO CLT (exclusivamente tempo, sem valores financeiros) ---
 // Art. 58, §1º da CLT: variações de horário no registro de ponto não excedentes
 // de 5 minutos por marcação, observado o limite máximo de 10 minutos diários,
@@ -698,6 +892,11 @@ const dom = {
   reportCompany: document.getElementById("reportCompany"),
   reportSummary: document.getElementById("reportSummary"),
   reportTable: document.getElementById("reportTable"),
+  closingList: document.getElementById("closingList"),
+  leaveForm: document.getElementById("leaveForm"),
+  leaveList: document.getElementById("leaveList"),
+  scheduleVigencyRow: document.getElementById("scheduleVigencyRow"),
+  scheduleHistory: document.getElementById("scheduleHistory"),
   toast: document.getElementById("toast"),
 };
 
@@ -761,6 +960,9 @@ async function startSession({ restoring = false } = {}) {
     state.selectedPunchDay = todayKey();
   }
   if (pendingCount()) flushOutbox();
+  if (state.me.role === "admin" && state.cloudStatus === "online") {
+    ensureClosingSnapshots().then((saved) => { if (saved) refreshUi(); });
+  }
 }
 
 function findCachedProfile(authId) {
@@ -822,6 +1024,9 @@ function bindEvents() {
   dom.reportForm.addEventListener("submit", onGenerateReport);
   dom.reportEmployee.addEventListener("change", () => populateReportCompanySelector(dom.reportEmployee.value));
   dom.navButtons.forEach((button) => button.addEventListener("click", () => showSection(button.dataset.section)));
+  if (dom.closingList) dom.closingList.addEventListener("click", onClosingListClick);
+  if (dom.leaveForm) dom.leaveForm.addEventListener("submit", onSaveLeave);
+  if (dom.leaveList) dom.leaveList.addEventListener("click", onLeaveListClick);
   if (dom.backupExportButton) dom.backupExportButton.addEventListener("click", exportBackup);
   dom.backupImportInput.addEventListener("change", importBackup);
 }
@@ -838,6 +1043,8 @@ function refreshUi() {
   renderProfileForm();
   renderAdjustmentsFromState();
   renderReportFromState();
+  renderClosingList();
+  renderLeaveList();
 }
 
 function renderAuthState() {
@@ -920,8 +1127,8 @@ function renderDashboardMetrics() {
   dom.dashboardMetrics.innerHTML = metrics.map((metric) => `
     <article class="metric">
       <span class="metric-label">${metric.label}</span>
-      <strong>${metric.value}</strong>
-      <p>${metric.detail}</p>
+      <strong>${escapeHtml(metric.value)}</strong>
+      <p>${escapeHtml(metric.detail)}</p>
     </article>
   `).join("");
 }
@@ -966,7 +1173,7 @@ function buildEmployeeMetrics() {
   return [
     { label: "Semana atual", value: formatMinutesClock(weekReport.totalWorkedMinutes), detail: `Extras ${formatMinutesClock(weekReport.totalOvertimeMinutes)}` },
     { label: "Mês atual", value: formatMinutesClock(monthReport.totalWorkedMinutes), detail: `Saldo ${formatMinutesSigned(monthReport.netBalanceMinutes)}` },
-    { label: "Previsto hoje", value: formatMinutesClock(todaySummary.expectedMinutes), detail: todaySummary.holidayName || todaySummary.journeyDescription },
+    { label: "Previsto hoje", value: formatMinutesClock(todaySummary.expectedMinutes), detail: todaySummary.holidayName || todaySummary.leaveName || todaySummary.journeyDescription },
     { label: "Próxima ação", value: nextType, detail: `${regularToday.length} batida(s) registrada(s) hoje` },
   ];
 }
@@ -1005,7 +1212,7 @@ function renderTodayHighlight() {
   dom.todayHighlight.innerHTML = `
     <div class="highlight-panel">
       <strong>${formatDate(today)}</strong>
-      <p>${escapeHtml(summary.holidayName || summary.journeyDescription)}</p>
+      <p>${escapeHtml(summary.holidayName || summary.leaveName || summary.journeyDescription)}</p>
       <div class="metric-grid compact-metric-grid top-gap">
         <article class="metric mini-metric"><span class="metric-label">Trabalhado</span><strong>${formatMinutesClock(summary.workedMinutes)}</strong><p>Total calculado até agora</p></article>
         <article class="metric mini-metric"><span class="metric-label">Extras</span><strong>${formatMinutesClock(summary.overtimeMinutes)}</strong><p>Somente após cumprir o previsto</p></article>
@@ -1076,7 +1283,7 @@ function renderEmployeeList() {
               <td>${escapeHtml(employee.username)}</td>
               <td>${JOURNEY_TYPES[employee.journeyType] ? JOURNEY_TYPES[employee.journeyType].label : "N/A"}</td>
               <td>${escapeHtml(employee.department || "Não informado")}</td>
-              <td>${escapeHtml(employee.workSchedule || "-")}</td>
+              <td>${escapeHtml(describeCurrentSchedule(employee))}</td>
               <td>${employee.companies.length ? escapeHtml(employee.companies.join(", ")) : "Nenhuma"}</td>
               <td>${getPunchesForDay(employee.id, todayKey()).filter(isRegularPunch).length} batida(s)</td>
               <td class="row-actions">
@@ -1151,6 +1358,12 @@ function renderExtraDayPreview() {
     submit.disabled = true;
     return;
   }
+  if (isDateClosed(dateKey)) {
+    submit.disabled = true;
+    dom.extraDayPreview.innerHTML = `<strong>Período ${monthLabelShort(monthKeyOf(dateKey))} fechado.</strong> Para lançar extras nesse mês, reabra o fechamento em Relatórios.`;
+    dom.extraDayPreview.classList.add("warning");
+    return;
+  }
   const punches = getPunchesForDay(employee.id, dateKey);
   const summary = summarizeDay(employee, dateKey, punches);
   const closed = isRegularJourneyClosed(punches);
@@ -1206,7 +1419,7 @@ function renderPunchSection() {
   dom.punchDayInput.value = dateKey;
   dom.punchSummary.innerHTML = `
     <div class="metric-grid compact-metric-grid">
-      <article class="metric mini-metric"><span class="metric-label">Data</span><strong>${formatDate(dateKey)}</strong><p>${escapeHtml(summary.holidayName || summary.journeyDescription)}</p></article>
+      <article class="metric mini-metric"><span class="metric-label">Data</span><strong>${formatDate(dateKey)}</strong><p>${escapeHtml(summary.holidayName || summary.leaveName || summary.journeyDescription)}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Previsto</span><strong>${formatMinutesClock(summary.expectedMinutes)}</strong><p>${summary.isWorkDay ? "Dia de trabalho" : "Dia de folga"}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Trabalhado</span><strong>${formatMinutesClock(summary.workedMinutes)}</strong><p>Saldo ${formatMinutesSigned(summary.overtimeMinutes - summary.missingMinutes)}</p></article>
       <article class="metric mini-metric"><span class="metric-label">Próxima ação</span><strong>${nextPunch ? nextPunch.label : "Jornada concluída"}</strong><p>${isToday ? "Batidas disponíveis apenas no dia atual" : "Visualização histórica"}</p></article>
@@ -1334,6 +1547,7 @@ function renderReportFromState() {
       <article class="metric"><span class="metric-label">Déficit</span><strong>${formatMinutesClock(state.report.totalMissingMinutes)}</strong><p>Atrasos, faltas e saídas antecipadas</p></article>
       <article class="metric"><span class="metric-label">Saldo líquido (banco de horas)</span><strong>${formatMinutesSigned(state.report.netBalanceMinutes)}</strong><p>${netInfo.label}</p></article>
     </div>
+    ${closureHintHtml(state.report)}
     <div class="hint-box top-gap">
       <strong>Tolerância legal aplicada</strong>
       <p>Art. 58, §1º da CLT: variações diárias de até ${CLT_TOLERANCE_DAILY_MINUTES} minutos (limite de ${CLT_TOLERANCE_PER_PUNCH_MINUTES} min por marcação) foram desconsideradas em ${state.report.toleranceDays} dia(s) do período. A tolerância incide só sobre a jornada regular; extras lançadas pelo administrador (${formatMinutesClock(state.report.totalExtraLaunchedMinutes)} no período) são computadas integralmente.</p>
@@ -1373,7 +1587,7 @@ function renderReportFromState() {
             <tr class="day-status-${day.status}">
               <td>${formatDate(day.date)}${day.toleranceApplied ? ' <span class="tolerance-mark" title="Tolerância Art. 58, §1º CLT aplicada sobre a jornada regular (variação ≤ 10 min desconsiderada)">§</span>' : ""}</td>
               <td>${day.weekDay}</td>
-              <td><span class="tag">${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</span></td>
+              <td><span class="tag">${escapeHtml(dayTypeLabel(day))}</span></td>
               <td>${escapeHtml(day.company || "-")}</td>
               <td>${day.times.clock_in || "-"}</td>
               <td>${day.times.lunch_out || "-"}</td>
@@ -1417,6 +1631,7 @@ function renderCompanyReport() {
       <article class="metric"><span class="metric-label">Horas trabalhadas</span><strong>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</strong><p>No período selecionado</p></article>
       <article class="metric"><span class="metric-label">Dias com atividade</span><strong>${activeDays.length}</strong><p>${formatDate(report.startDate)} a ${formatDate(report.endDate)}</p></article>
     </div>
+    ${closureHintHtml(report)}
     <div class="hint-box top-gap">
       <strong>Relatório por empresa</strong>
       <p>Este filtro apresenta somente o tempo efetivamente trabalhado na empresa selecionada. Carga prevista, extras, déficit e banco de horas permanecem no relatório Geral.</p>
@@ -1444,7 +1659,7 @@ function renderCompanyReport() {
             <tr>
               <td>${formatDate(day.date)}</td>
               <td>${day.weekDay}</td>
-              <td><span class="tag">${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</span></td>
+              <td><span class="tag">${escapeHtml(dayTypeLabel(day))}</span></td>
               <td>${escapeHtml(report.companyFilter)}</td>
               <td>${formatCompanySegments(day.companySegments)}</td>
               <td><strong>${formatMinutesClock(day.companyWorkedMinutes)}</strong></td>
@@ -1455,6 +1670,228 @@ function renderCompanyReport() {
       </table>
     </div>
   `;
+}
+
+function closureHintHtml(report) {
+  if (!report.closureNote) return "";
+  return `<div class="hint-box top-gap closed-note"><strong>Período fechado</strong><p>${escapeHtml(report.closureNote)}. Os dias desses meses são exibidos como foram fechados e não mudam com alterações posteriores.</p></div>`;
+}
+
+// --- TELA DE FÉRIAS COLETIVAS (admin) ---
+function countWorkDaysAffected(startDate, endDate) {
+  return enumerateDates(startDate, endDate).filter((dateKey) => {
+    const weekday = parseDateKey(dateKey).getDay();
+    return weekday !== 0 && weekday !== 6 && !holidayName(dateKey);
+  }).length;
+}
+
+function renderLeaveList() {
+  if (!dom.leaveList) return;
+  if (!state.me || state.me.role !== "admin") {
+    dom.leaveList.innerHTML = "";
+    return;
+  }
+  const leaves = (state.db.leaves || []).slice().sort((a, b) => b.startDate.localeCompare(a.startDate) || b.createdAt.localeCompare(a.createdAt));
+  if (!leaves.length) {
+    dom.leaveList.innerHTML = '<div class="hint-box"><p>Nenhum período de férias coletivas lançado.</p></div>';
+    return;
+  }
+  dom.leaveList.innerHTML = `
+    <div class="table-wrap">
+      <table class="leave-table">
+        <thead><tr><th>Período</th><th>Situação</th><th>Detalhes</th><th>Ação</th></tr></thead>
+        <tbody>
+          ${leaves.map((leave) => {
+            const closed = enumerateDates(leave.startDate, leave.endDate).some(isDateClosed);
+            const status = leave.revokedAt ? '<span class="tag">Revogado</span>' : '<span class="tag tag-leave">Ativo</span>';
+            const detail = leave.revokedAt
+              ? `Revogado em ${escapeHtml(formatDateTime(leave.revokedAt))} por ${escapeHtml(describeUser(leave.revokedBy))}. Motivo: ${escapeHtml(leave.revokeReason || "-")}.`
+              : `${escapeHtml(leave.description || "Sem descrição")}. ${countWorkDaysAffected(leave.startDate, leave.endDate)} dia(s) útil(eis) sem carga prevista.`;
+            const action = leave.revokedAt ? "" : closed
+              ? '<span class="tag">Mês fechado</span>'
+              : `<button class="small-btn small-danger" type="button" data-revoke-leave="${escapeHtml(leave.id)}">Revogar</button>`;
+            return `<tr class="${leave.revokedAt ? "punch-reverted" : ""}"><td><strong>${formatDate(leave.startDate)} a ${formatDate(leave.endDate)}</strong></td><td>${status}</td><td>${detail}</td><td class="row-actions">${action}</td></tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function onSaveLeave(event) {
+  event.preventDefault();
+  const submit = dom.leaveForm.querySelector('button[type="submit"]');
+  try {
+    const formData = new FormData(dom.leaveForm);
+    const startDate = String(formData.get("startDate") || "");
+    const endDate = String(formData.get("endDate") || "");
+    const description = String(formData.get("description") || "").trim();
+    if (!startDate || !endDate) throw new Error("Informe o primeiro e o último dia de férias.");
+    if (endDate < startDate) throw new Error("O último dia precisa ser igual ou posterior ao primeiro.");
+    if (enumerateDates(startDate, endDate).length > 93) throw new Error("Período longo demais: lance no máximo 93 dias por vez.");
+    const closedDay = enumerateDates(startDate, endDate).find(isDateClosed);
+    if (closedDay) throw new Error(`O período ${monthLabelShort(monthKeyOf(closedDay))} está fechado. Reabra o fechamento para lançar férias nesse mês.`);
+    const overlap = (state.db.leaves || []).find((item) => !item.revokedAt && item.startDate <= endDate && item.endDate >= startDate);
+    if (overlap) throw new Error(`Já existe férias coletivas de ${formatDate(overlap.startDate)} a ${formatDate(overlap.endDate)}. Revogue a anterior para lançar de novo.`);
+    submit.disabled = true;
+    const saved = normalizeLeave(await apiInsertLeave({ startDate, endDate, description }));
+    if (saved) state.db.leaves.push(saved);
+    logEvent("info", "collective_leave_added", { startDate, endDate });
+    persistDatabase();
+    dom.leaveForm.reset();
+    refreshUi();
+    showSection("employeesSection");
+    toast(`Férias coletivas lançadas de ${formatDate(startDate)} a ${formatDate(endDate)}: ${countWorkDaysAffected(startDate, endDate)} dia(s) útil(eis) sem carga prevista.`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+async function onLeaveListClick(event) {
+  const button = event.target.closest("[data-revoke-leave]");
+  if (!button) return;
+  const leave = (state.db.leaves || []).find((item) => item.id === button.dataset.revokeLeave);
+  if (!leave || leave.revokedAt) return;
+  const reason = window.prompt(`Informe o motivo para revogar as férias coletivas de ${formatDate(leave.startDate)} a ${formatDate(leave.endDate)}. Os dias voltam a ter carga prevista.`);
+  if (reason === null) return;
+  button.disabled = true;
+  try {
+    if (reason.trim().length < 5) throw new Error("Informe o motivo da revogação (mínimo de 5 caracteres).");
+    const row = await apiRevokeLeave(leave.id, reason.trim());
+    if (!row) throw new Error("Lançamento não encontrado ou já revogado.");
+    Object.assign(leave, normalizeLeave(row));
+    persistDatabase();
+    refreshUi();
+    showSection("employeesSection");
+    toast("Férias coletivas revogadas. Os dias voltam a ter carga prevista.");
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// --- TELA DE FECHAMENTO DE PERÍODOS (admin) ---
+function closingCandidates(limit = 12) {
+  const current = parseDateKey(monthKeyOf(todayKey()));
+  const periods = new Set();
+  for (let back = 1; back <= limit; back++) {
+    periods.add(toDateKeyLocal(new Date(current.getFullYear(), current.getMonth() - back, 1, 12)));
+  }
+  (state.db.closings || []).forEach((item) => periods.add(item.period));
+  return Array.from(periods).filter((period) => period < monthKeyOf(todayKey())).sort().reverse();
+}
+
+function renderClosingList() {
+  if (!dom.closingList) return;
+  if (!state.me || state.me.role !== "admin") {
+    dom.closingList.innerHTML = "";
+    return;
+  }
+  const rows = closingCandidates().map((period) => {
+    const active = activeClosingFor(period);
+    const history = (state.db.closings || []).filter((item) => item.period === period).sort((a, b) => a.closedAt.localeCompare(b.closedAt));
+    const lastReopen = history.filter((item) => item.reopenedAt).pop();
+    let status;
+    let detail;
+    let action;
+    if (active) {
+      const expected = employeesForPeriod(period).length;
+      const saved = (state.db.snapshots || []).filter((item) => item.closingId === active.id).length;
+      status = '<span class="tag tag-closed">Fechado</span>';
+      detail = escapeHtml(describeClosing(active)) + (saved < expected ? `. Retrato pendente para ${expected - saved} colaborador(es); é gravado automaticamente com o administrador conectado.` : ".");
+      action = `<button class="small-btn small-danger" type="button" data-reopen-period="${period}">Reabrir</button>`;
+    } else {
+      status = '<span class="tag">Aberto</span>';
+      detail = lastReopen
+        ? `Reaberto em ${escapeHtml(formatDateTime(lastReopen.reopenedAt))} por ${escapeHtml(describeUser(lastReopen.reopenedBy))}. Motivo: ${escapeHtml(lastReopen.reopenReason || "-")}.`
+        : "Aceita batidas e ajustes.";
+      action = `<button class="small-btn" type="button" data-close-period="${period}">Fechar mês</button>`;
+    }
+    return `<tr><td><strong>${monthLabel(period)}</strong></td><td>${status}</td><td>${detail}</td><td class="row-actions">${action}</td></tr>`;
+  }).join("");
+  dom.closingList.innerHTML = `
+    <div class="table-wrap">
+      <table class="closing-table">
+        <thead><tr><th>Mês</th><th>Situação</th><th>Detalhes</th><th>Ação</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function onClosingListClick(event) {
+  const closeButton = event.target.closest("[data-close-period]");
+  const reopenButton = event.target.closest("[data-reopen-period]");
+  if (!closeButton && !reopenButton) return;
+  const button = closeButton || reopenButton;
+  button.disabled = true;
+  try {
+    if (closeButton) await closeMonth(closeButton.dataset.closePeriod);
+    else await reopenMonth(reopenButton.dataset.reopenPeriod);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function reloadFromCloud() {
+  state.db = await loadDatabase(state.me);
+  if (state.cloudStatus !== "online") throw new Error("Sem conexão com o servidor. Nada foi alterado.");
+}
+
+async function closeMonth(period) {
+  const label = monthLabelShort(period);
+  const pendingInMonth = Object.values(outbox.pending.inserts)
+    .some((punch) => monthKeyOf(toDateKeyLocal(new Date(punch.timestamp))) === period);
+  if (pendingInMonth || Object.keys(outbox.pending.reverts).length) {
+    throw new Error(`Há registros ainda não sincronizados. Aguarde a sincronização antes de fechar ${label}.`);
+  }
+  if (!window.confirm(`Fechar ${label}? Depois de fechado, o mês não aceita batidas, reversões nem mudança de jornada, e o espelho fica congelado. Só é possível alterar reabrindo o fechamento com motivo.`)) return;
+  // Retrato calculado sobre a cópia mais recente do servidor.
+  await reloadFromCloud();
+  const snapshots = employeesForPeriod(period).map((employee) => ({ employeeId: employee.id, report: buildPeriodSnapshot(employee, period) }));
+  const result = await apiRpc("close_period", { p_period: period, p_snapshots: snapshots });
+  logEvent("info", "period_closed", { period, snapshots: result && result.snapshots });
+  await reloadFromCloud().catch((error) => logEvent("warn", "reload_after_close_failed", { message: error.message }));
+  refreshUi();
+  toast(`${label} fechado. Espelho congelado para ${snapshots.length} colaborador(es).`);
+}
+
+async function reopenMonth(period) {
+  const label = monthLabelShort(period);
+  const reason = window.prompt(`Informe o motivo para reabrir ${label}. A reabertura fica registrada e o mês volta a aceitar ajustes.`);
+  if (reason === null) return;
+  if (reason.trim().length < 5) throw new Error("Informe o motivo da reabertura (mínimo de 5 caracteres).");
+  await apiRpc("reopen_period", { p_period: period, p_reason: reason.trim() });
+  logEvent("info", "period_reopened", { period });
+  await reloadFromCloud().catch((error) => logEvent("warn", "reload_after_reopen_failed", { message: error.message }));
+  refreshUi();
+  toast(`${label} reaberto. Feche novamente depois dos ajustes.`);
+}
+
+// Fechamento automático (dia 2) grava só a trava; o retrato de cada colaborador
+// é completado aqui, com os registros já travados, assim que o admin entra.
+async function ensureClosingSnapshots() {
+  let saved = 0;
+  for (const closing of (state.db.closings || []).filter((item) => !item.reopenedAt)) {
+    const missing = employeesForPeriod(closing.period)
+      .filter((employee) => !(state.db.snapshots || []).some((item) => item.closingId === closing.id && item.employeeId === employee.id));
+    if (!missing.length) continue;
+    try {
+      const snapshots = missing.map((employee) => ({ employeeId: employee.id, report: buildPeriodSnapshot(employee, closing.period) }));
+      await apiRpc("save_period_snapshots", { p_period: closing.period, p_snapshots: snapshots });
+      snapshots.forEach((item) => state.db.snapshots.push({ closingId: closing.id, employeeId: item.employeeId, report: item.report, createdAt: nowIso() }));
+      saved += snapshots.length;
+    } catch (error) {
+      logEvent("warn", "snapshot_save_failed", { period: closing.period, message: error.message });
+    }
+  }
+  if (saved) persistDatabase();
+  return saved;
 }
 
 function renderProfileForm() {
@@ -1498,7 +1935,7 @@ function renderPunchTable(container, punches, allowDelete) {
                 </div>
               </td>
               <td>${formatPunchSource(punch.source)}</td>
-              ${allowDelete ? `<td>${reverted ? '<span class="tag">Revertido</span>' : `<button class="small-btn small-danger" type="button" data-delete-punch="${escapeHtml(punch.id)}">Reverter</button>`}</td>` : ""}
+              ${allowDelete ? `<td>${reverted ? '<span class="tag">Revertido</span>' : isDateClosed(toDateKeyLocal(new Date(punch.timestamp))) ? '<span class="tag">Mês fechado</span>' : `<button class="small-btn small-danger" type="button" data-delete-punch="${escapeHtml(punch.id)}">Reverter</button>`}</td>` : ""}
             </tr>
           `;
           }).join("")}
@@ -1567,9 +2004,12 @@ async function onSaveEmployee(event) {
     const department = String(formData.get("department") || "").trim();
     const companies = normalizeCompanies(formData.get("companies"));
     const workSchedule = String(formData.get("workSchedule") || "").trim();
-    const expectedHoursWeekly = Array.from({ length: 7 }, (_, i) => Number(formData.get(`expectedHours${i}`)) || 0);
+    const expectedHoursWeekly = Array.from({ length: 7 }, (_, i) => Number(String(formData.get(`expectedHours${i}`) || "0").replace(",", ".")) || 0);
+    const validFrom = String(formData.get("validFrom") || "");
+    const scheduleReason = String(formData.get("scheduleReason") || "").trim();
 
     if (!name) throw new Error("Informe o nome do colaborador.");
+    if (expectedHoursWeekly.some((value) => value < 0 || value > 24)) throw new Error("Horas previstas por dia devem ficar entre 0 e 24.");
     if (!username) throw new Error("Informe o login do colaborador.");
     if (!/^[a-z0-9][a-z0-9._-]{1,39}$/.test(username)) throw new Error("Login inválido: use letras minúsculas, números, ponto, hífen ou sublinhado (sem espaços ou acentos).");
     if (!JOURNEY_TYPES[journeyType]) throw new Error("Selecione um tipo de jornada válido.");
@@ -1577,26 +2017,44 @@ async function onSaveEmployee(event) {
     if (password && password.length < 8) throw new Error("A senha deve ter pelo menos 8 caracteres.");
     ensureUniqueUsername(username, employeeId || null);
 
-    const fields = { name, journeyType, department, companies, workSchedule, expectedHoursWeekly };
+    const fields = { name, journeyType, department, companies };
     let payload;
+    let scheduleChange = null;
     if (employeeId) {
       const employee = findUserById(employeeId);
       if (!employee || employee.role !== "employee") throw new Error("Colaborador não encontrado.");
+      // Jornada não é editada no cadastro: alteração vira nova versão com vigência.
+      const baseline = state.employeeFormBaseline || latestSchedule(employee);
+      if (!sameWeeklyHours(baseline.expectedHoursWeekly, expectedHoursWeekly) || (baseline.workSchedule || "") !== workSchedule) {
+        if (!validFrom) throw new Error("Informe a partir de quando a nova jornada vale.");
+        const closedUntil = lastClosedDay();
+        if (closedUntil && validFrom <= closedUntil) {
+          throw new Error(`A nova jornada precisa começar depois do último mês fechado (${monthLabelShort(monthKeyOf(closedUntil))}).`);
+        }
+        scheduleChange = { employeeId, validFrom, expectedHoursWeekly, workSchedule, reason: scheduleReason };
+      }
       payload = { action: "update", id: employeeId, ...fields, username, ...(password ? { password } : {}) };
     } else {
       if (!password) throw new Error("Informe uma senha inicial com pelo menos 8 caracteres.");
-      payload = { action: "create", ...fields, username, password };
+      payload = { action: "create", ...fields, workSchedule, expectedHoursWeekly, username, password };
     }
 
     submit.disabled = true;
+    if (scheduleChange) {
+      const created = normalizeSchedule(await apiInsertSchedule(scheduleChange));
+      if (created) state.db.schedules.push(created);
+      state.employeeFormBaseline = { expectedHoursWeekly, workSchedule }; // nova tentativa não duplica a versão
+      logEvent("info", "schedule_version_added", { employeeId, validFrom, weeklyMinutes: weeklyMinutes(expectedHoursWeekly) });
+    }
     // Atualização é idempotente (pode repetir); criação não repete para não duplicar conta.
     const saved = normalizeUser(await callAdminUsers(payload, { retries: employeeId ? 2 : 0 }));
     const index = state.db.users.findIndex((user) => user.id === saved.id);
     if (index >= 0) state.db.users[index] = saved;
     else state.db.users.push(saved);
     persistDatabase();
+    const scheduleNote = scheduleChange ? ` Nova jornada vale a partir de ${formatDate(scheduleChange.validFrom)}; dias anteriores não mudam.` : "";
     toast(employeeId
-      ? (password ? "Colaborador atualizado. A nova senha vale a partir do próximo acesso e deverá ser trocada pelo colaborador." : "Colaborador atualizado.")
+      ? (password ? `Colaborador atualizado. A nova senha vale a partir do próximo acesso e deverá ser trocada pelo colaborador.${scheduleNote}` : `Colaborador atualizado.${scheduleNote}`)
       : "Colaborador cadastrado. No primeiro acesso ele deverá trocar a senha inicial.");
     resetEmployeeForm();
     refreshUi();
@@ -1625,17 +2083,65 @@ function onEmployeeListClick(event) {
   dom.employeeForm.elements.journeyType.value = employee.journeyType;
   dom.employeeForm.elements.department.value = employee.department;
   dom.employeeForm.elements.companies.value = employee.companies.join(", ");
-  if (dom.employeeForm.elements.workSchedule) dom.employeeForm.elements.workSchedule.value = employee.workSchedule;
-  
-  const fallbackHours = employee.expectedHours || (employee.journeyType === "meio-periodo" ? 4 : 8);
+
+  // O formulário parte da jornada vigente na data sugerida; mudar horas ou
+  // descrição gera uma versão nova a partir da data informada.
+  const startDate = defaultScheduleStart();
+  const current = scheduleFor(employee, startDate);
+  state.employeeFormBaseline = { expectedHoursWeekly: current.expectedHoursWeekly.slice(), workSchedule: current.workSchedule || "" };
+  if (dom.employeeForm.elements.workSchedule) dom.employeeForm.elements.workSchedule.value = current.workSchedule || "";
   for (let i = 0; i < 7; i++) {
-    if (dom.employeeForm.elements[`expectedHours${i}`]) {
-      dom.employeeForm.elements[`expectedHours${i}`].value = employee.expectedHoursWeekly 
-        ? employee.expectedHoursWeekly[i] 
-        : (i === 0 || i === 6 ? 0 : fallbackHours);
-    }
+    if (dom.employeeForm.elements[`expectedHours${i}`]) dom.employeeForm.elements[`expectedHours${i}`].value = current.expectedHoursWeekly[i];
   }
+  if (dom.employeeForm.elements.validFrom) {
+    dom.employeeForm.elements.validFrom.value = startDate;
+    dom.employeeForm.elements.validFrom.min = addDaysKey(lastClosedDay(), 1) || "";
+    dom.employeeForm.elements.scheduleReason.value = "";
+  }
+  if (dom.scheduleVigencyRow) dom.scheduleVigencyRow.classList.remove("hidden");
+  renderScheduleHistory(employee);
   showSection("employeesSection");
+}
+
+// 1º dia do mês atual, ou o dia seguinte ao último mês fechado, o que vier depois.
+function defaultScheduleStart() {
+  const monthStart = monthKeyOf(todayKey());
+  const afterClosed = addDaysKey(lastClosedDay(), 1);
+  return afterClosed && afterClosed > monthStart ? afterClosed : monthStart;
+}
+
+function addDaysKey(dateKey, amount) {
+  return dateKey ? toDateKeyLocal(addDays(parseDateKey(dateKey), amount)) : null;
+}
+
+function formatHoursValue(value) {
+  return String(Number(value)).replace(".", ",");
+}
+
+function renderScheduleHistory(employee) {
+  if (!dom.scheduleHistory) return;
+  const versions = schedulesOf(employee.id).slice().reverse();
+  if (!versions.length) {
+    dom.scheduleHistory.classList.add("hidden");
+    dom.scheduleHistory.innerHTML = "";
+    return;
+  }
+  const days = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+  const today = todayKey();
+  dom.scheduleHistory.classList.remove("hidden");
+  dom.scheduleHistory.innerHTML = `
+    <strong>Histórico de jornada</strong>
+    <ul class="schedule-history">
+      ${versions.map((version) => {
+        const status = version.validFrom > today ? "agendada" : (scheduleFor(employee, today) === version ? "vigente" : "anterior");
+        const start = version.validFrom === SCHEDULE_ORIGIN ? "Jornada inicial" : `A partir de ${formatDate(version.validFrom)}`;
+        const hours = version.expectedHoursWeekly.map((value, index) => (value ? `${days[index]} ${formatHoursValue(value)}h` : "")).filter(Boolean).join(", ");
+        const author = version.createdBy ? ` por ${escapeHtml(describeUser(version.createdBy))}` : "";
+        return `<li><span class="tag">${status}</span> <strong>${start}</strong>: ${escapeHtml(hours || "sem horas previstas")} (${formatMinutesClock(weeklyMinutes(version.expectedHoursWeekly))} semanais)`
+          + `${version.reason ? `. Motivo: ${escapeHtml(version.reason)}` : ""}${version.createdAt && version.validFrom !== SCHEDULE_ORIGIN ? `. Registrada em ${escapeHtml(formatDateTime(version.createdAt))}${author}` : ""}.</li>`;
+      }).join("")}
+    </ul>
+  `;
 }
 
 function resetEmployeeForm() {
@@ -1648,6 +2154,12 @@ function resetEmployeeForm() {
     if (dom.employeeForm.elements[`expectedHours${i}`]) {
       dom.employeeForm.elements[`expectedHours${i}`].value = (i === 0 || i === 6) ? 0 : 8;
     }
+  }
+  state.employeeFormBaseline = null;
+  if (dom.scheduleVigencyRow) dom.scheduleVigencyRow.classList.add("hidden");
+  if (dom.scheduleHistory) {
+    dom.scheduleHistory.classList.add("hidden");
+    dom.scheduleHistory.innerHTML = "";
   }
 }
 
@@ -1889,13 +2401,16 @@ function importBackup(event) {
       const imported = normalizeDatabase(parsed);
       const knownUsers = new Set(state.db.users.map((user) => user.id));
       const existing = new Set(state.db.punches.map((punch) => punch.id));
-      const fresh = imported.punches.filter((punch) => !existing.has(punch.id) && knownUsers.has(punch.employeeId));
+      const candidates = imported.punches.filter((punch) => !existing.has(punch.id) && knownUsers.has(punch.employeeId));
+      const fresh = candidates.filter((punch) => !isDateClosed(toDateKeyLocal(new Date(punch.timestamp))));
+      const inClosed = candidates.length - fresh.length;
       const orphans = imported.punches.filter((punch) => !knownUsers.has(punch.employeeId)).length;
       state.db.punches.push(...fresh);
       const synced = await persistPunches(fresh);
       refreshUi();
       const notes = [`${fresh.length} batida(s) nova(s) importada(s).`];
       if (orphans) notes.push(`${orphans} ignorada(s) por pertencer a usuário inexistente.`);
+      if (inClosed) notes.push(`${inClosed} ignorada(s) por cair em mês fechado.`);
       if (imported.users.length) notes.push("Cadastros de usuários do arquivo não são importados.");
       toast(withSyncNote(notes.join(" "), synced));
     } catch (error) {
@@ -1918,6 +2433,7 @@ function reportCsvText() {
     ["Setor", state.report.employee.department || "Não informado"],
     ["Período", `${formatDate(state.report.startDate)} a ${formatDate(state.report.endDate)}`],
     ["Jornada", JOURNEY_TYPES[state.report.employee.journeyType] ? JOURNEY_TYPES[state.report.employee.journeyType].label : "N/A"],
+    ["Situação do período", state.report.closureNote || "Aberto"],
     [],
     ["FECHAMENTO DO PERÍODO"],
     ["Total de Horas Previstas", formatMinutesClock(state.report.expectedMinutes)],
@@ -1935,7 +2451,7 @@ function reportCsvText() {
     ...state.report.days.map((day) => [
       formatDate(day.date),
       day.weekDay,
-      day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga"),
+      dayTypeLabel(day),
       day.company || "-",
       day.times.clock_in || "-",
       day.times.lunch_out || "-",
@@ -1989,13 +2505,14 @@ function companyReportCsvText() {
     ["Setor", report.employee.department || "Não informado"],
     ["Empresa", report.companyFilter],
     ["Período", `${formatDate(report.startDate)} a ${formatDate(report.endDate)}`],
+    ["Situação do período", report.closureNote || "Aberto"],
     ["Total de horas trabalhadas", formatMinutesClock(report.totalCompanyWorkedMinutes)],
     [],
     ["Data", "Dia", "Tipo", "Empresa", "Períodos trabalhados", "Horas trabalhadas"],
     ...activeDays.map((day) => [
       formatDate(day.date),
       day.weekDay,
-      day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga"),
+      dayTypeLabel(day),
       report.companyFilter,
       formatCompanySegmentsText(day.companySegments),
       formatMinutesClock(day.companyWorkedMinutes),
@@ -2017,7 +2534,21 @@ function downloadCompanyReportCsv() {
 function buildReport(employee, startDate, endDate, companyFilter = "") {
   const punches = getPunchesForRange(employee.id, startDate, endDate);
   const grouped = groupPunchesByDay(punches);
-  const days = enumerateDates(startDate, endDate).map((dateKey) => summarizeDay(employee, dateKey, grouped.get(dateKey) || []));
+  // Dias de mês fechado vêm do retrato do fechamento: nem mudança de jornada,
+  // feriado ou regra de cálculo posterior altera um espelho já fechado.
+  const frozenDays = new Map();
+  const closedPeriods = new Set();
+  for (let period = monthKeyOf(startDate); period <= monthKeyOf(endDate); ) {
+    const closing = activeClosingFor(period);
+    const snapshot = snapshotFor(employee.id, closing);
+    if (closing) closedPeriods.add(period);
+    if (snapshot) snapshot.days.forEach((day) => frozenDays.set(day.date, day));
+    const date = parseDateKey(period);
+    period = toDateKeyLocal(new Date(date.getFullYear(), date.getMonth() + 1, 1, 12));
+  }
+  const days = enumerateDates(startDate, endDate).map((dateKey) => (frozenDays.has(dateKey)
+    ? { ...frozenDays.get(dateKey), frozen: true }
+    : summarizeDay(employee, dateKey, grouped.get(dateKey) || [])));
 
   const totalOvertimeWeekdayMinutes = days.reduce((total, day) => total + day.overtimeWeekdayMinutes, 0);
   const totalOvertimeSundayHolidayMinutes = days.reduce((total, day) => total + day.overtimeSundayHolidayMinutes, 0);
@@ -2046,19 +2577,25 @@ function buildReport(employee, startDate, endDate, companyFilter = "") {
     // Saldo Líquido (Banco de Horas): Extras - Déficit. Positivo = credor.
     netBalanceMinutes: totalOvertimeMinutes - totalMissingMinutes,
     toleranceDays: days.filter((day) => day.toleranceApplied).length,
+    closedPeriods: Array.from(closedPeriods),
+    closureNote: closedPeriods.size ? describeReportClosure(startDate, endDate) : "",
     days,
   };
 }
 
 function summarizeDay(employee, dateKey, punches) {
   const holiday = holidayName(dateKey);
+  // Férias coletivas: dia sem carga prevista (feriado prevalece no rótulo e na classificação).
+  const leave = holiday ? null : leaveFor(dateKey);
+  const leaveName = leave ? `Férias coletivas${leave.description ? ` (${leave.description})` : ""}` : "";
   const date = parseDateKey(dateKey);
   const dayOfWeek = date.getDay(); // 0 = Domingo, 6 = Sábado
-  const expectedHoursForDay = employee.expectedHoursWeekly ? employee.expectedHoursWeekly[dayOfWeek] : (dayOfWeek === 0 || dayOfWeek === 6 ? 0 : (employee.expectedHours || (employee.journeyType === "meio-periodo" ? 4 : 8)));
-  const baseExpectedMinutes = expectedHoursForDay * 60;
-  const isWorkDay = !holiday && baseExpectedMinutes > 0;
+  const schedule = scheduleFor(employee, dateKey);
+  const expectedHoursForDay = Number(schedule.expectedHoursWeekly[dayOfWeek]) || 0;
+  const baseExpectedMinutes = Math.round(expectedHoursForDay * 60);
+  const isWorkDay = !holiday && !leave && baseExpectedMinutes > 0;
   const journey = JOURNEY_TYPES[employee.journeyType];
-  const expectedMinutes = holiday ? 0 : baseExpectedMinutes;
+  const expectedMinutes = holiday || leave ? 0 : baseExpectedMinutes;
 
   const sortedPunches = punches.filter(isActivePunch).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
   const regularPunches = sortedPunches.filter(isRegularPunch);
@@ -2141,9 +2678,11 @@ function summarizeDay(employee, dateKey, punches) {
     date: dateKey,
     weekDay: WEEKDAY_NAMES[date.getDay()],
     holidayName: holiday,
+    leaveName,
     isWorkDay,
     isSunday,
-    journeyDescription: journey ? (employee.workSchedule ? `${journey.label} (${employee.workSchedule})` : journey.label) : "Jornada não definida",
+    journeyDescription: journey ? (schedule.workSchedule ? `${journey.label} (${schedule.workSchedule})` : journey.label) : "Jornada não definida",
+    scheduleValidFrom: schedule.validFrom,
     expectedMinutes,
     workedMinutes,
     regularWorkedMinutes,
@@ -2233,6 +2772,7 @@ async function addPunch(payload, options = { enforceSequence: false }) {
   if (!REGULAR_PUNCH_VALUES.has(payload.punchType)) throw new Error("Tipo de batida inválido.");
 
   const dateKey = toDateKeyLocal(new Date(payload.timestamp));
+  assertDateOpen(dateKey);
   await refreshDayFromCloud(payload.employeeId, dateKey);
   const punches = getPunchesForDay(payload.employeeId, dateKey).filter(isRegularPunch);
   const expectedPunchesList = getExpectedPunches(employee.journeyType);
@@ -2283,6 +2823,7 @@ function validateExtraPeriod({ employeeId, date, startTime, endTime, company, no
   const employee = findUserById(employeeId);
   if (!employee || employee.role !== "employee") throw new Error("Colaborador não encontrado.");
   if (!date || !startTime || !endTime) throw new Error("Informe data, horário de início e horário de fim das extras.");
+  assertDateOpen(date);
   if (!company || !employee.companies.includes(company)) throw new Error("Selecione uma empresa autorizada para o colaborador.");
   if (!notes) throw new Error("Informe a justificativa do lançamento de horas extras.");
 
@@ -2329,6 +2870,7 @@ async function revertPunch(punchId, reason, actorId) {
   if (!cleanReason) throw new Error("Informe o motivo da reversão.");
   const punch = state.db.punches.find((item) => item.id === punchId);
   if (!punch || !isActivePunch(punch)) throw new Error("Apontamento não encontrado ou já revertido.");
+  assertDateOpen(toDateKeyLocal(new Date(punch.timestamp)));
 
   const targets = isExtraPunch(punch) && punch.pairId
     ? state.db.punches.filter((item) => item.pairId === punch.pairId && isActivePunch(item))
@@ -2428,14 +2970,25 @@ async function loadDatabase(profile) {
   const startedAt = Date.now();
   const key = `${CACHE_KEY_PREFIX}${profile.id}`;
   try {
-    // Duas leituras independentes em paralelo; cada uma pagina internamente.
-    const [users, punches] = await Promise.all([
+    // Tabelas da v8.2: se o banco ainda não tiver a migração (404), o app segue
+    // com a jornada do cadastro e sem fechamentos, em vez de cair para offline.
+    const optionalTable = (table, options) => apiFetchAll(table, { ...options, correlationId }).catch((error) => {
+      if (error.status !== 404) throw error;
+      logEvent("warn", "optional_table_missing", { correlationId, table });
+      return [];
+    });
+    // Leituras independentes em paralelo; cada uma pagina internamente.
+    const [users, punches, schedules, closings, snapshots, leaves] = await Promise.all([
       apiFetchAll("users", { select: USER_COLUMNS.join(","), order: "id.asc", correlationId }),
       apiFetchAll("punches", { select: PUNCH_COLUMNS.join(","), order: "timestamp.asc,id.asc", correlationId }),
+      optionalTable("work_schedules", { select: SCHEDULE_COLUMNS.join(","), order: "validFrom.asc,createdAt.asc,id.asc" }),
+      optionalTable("period_closings", { select: CLOSING_COLUMNS.join(","), order: "period.asc,closedAt.asc,id.asc" }),
+      optionalTable("period_snapshots", { select: SNAPSHOT_COLUMNS.join(","), order: "closingId.asc,employeeId.asc" }),
+      optionalTable("collective_leaves", { select: LEAVE_COLUMNS.join(","), order: "startDate.asc,createdAt.asc,id.asc" }),
     ]);
     state.cloudStatus = "online";
-    logEvent("info", "database_loaded", { correlationId, users: users.length, punches: punches.length, elapsedMs: Date.now() - startedAt });
-    const database = mergePendingInto(normalizeDatabase({ users, punches }));
+    logEvent("info", "database_loaded", { correlationId, users: users.length, punches: punches.length, schedules: schedules.length, closings: closings.length, elapsedMs: Date.now() - startedAt });
+    const database = mergePendingInto(normalizeDatabase({ users, punches, schedules, closings, snapshots, leaves }));
     writeCache(key, profile, database);
     return database;
   } catch (error) {
@@ -2464,6 +3017,10 @@ function normalizeDatabase(data) {
 
   database.users = Array.isArray(data.users) ? data.users.map(normalizeUser).filter(Boolean) : [];
   database.punches = Array.isArray(data.punches) ? data.punches.map(normalizePunch).filter(Boolean) : [];
+  database.schedules = Array.isArray(data.schedules) ? data.schedules.map(normalizeSchedule).filter(Boolean) : [];
+  database.closings = Array.isArray(data.closings) ? data.closings.map(normalizeClosing).filter(Boolean) : [];
+  database.leaves = Array.isArray(data.leaves) ? data.leaves.map(normalizeLeave).filter(Boolean) : [];
+  database.snapshots = Array.isArray(data.snapshots) ? data.snapshots.filter((item) => item && item.closingId && item.employeeId && item.report) : [];
   database.updatedAt = typeof data.updatedAt === "string" ? data.updatedAt : nowIso();
   return database;
 }
@@ -2514,8 +3071,53 @@ function normalizePunch(punch) {
   };
 }
 
+function normalizeSchedule(row) {
+  if (!row || !row.employeeId || !row.validFrom) return null;
+  const hours = Array.isArray(row.expectedHoursWeekly) ? row.expectedHoursWeekly.map(Number) : [];
+  if (hours.length !== 7 || hours.some((value) => !Number.isFinite(value) || value < 0 || value > 24)) return null;
+  return {
+    id: String(row.id || makeId()),
+    employeeId: String(row.employeeId),
+    validFrom: String(row.validFrom).slice(0, 10),
+    expectedHoursWeekly: hours,
+    workSchedule: String(row.workSchedule || ""),
+    reason: String(row.reason || ""),
+    createdAt: String(row.createdAt || nowIso()),
+    createdBy: row.createdBy ? String(row.createdBy) : null,
+  };
+}
+
+function normalizeLeave(row) {
+  if (!row || !row.id || !row.startDate || !row.endDate) return null;
+  return {
+    id: String(row.id),
+    startDate: String(row.startDate).slice(0, 10),
+    endDate: String(row.endDate).slice(0, 10),
+    description: String(row.description || ""),
+    createdAt: String(row.createdAt || ""),
+    createdBy: row.createdBy ? String(row.createdBy) : null,
+    revokedAt: row.revokedAt ? String(row.revokedAt) : null,
+    revokedBy: row.revokedBy ? String(row.revokedBy) : null,
+    revokeReason: row.revokeReason ? String(row.revokeReason) : null,
+  };
+}
+
+function normalizeClosing(row) {
+  if (!row || !row.id || !row.period) return null;
+  return {
+    id: String(row.id),
+    period: String(row.period).slice(0, 10),
+    mode: row.mode === "auto" ? "auto" : "manual",
+    closedAt: String(row.closedAt || ""),
+    closedBy: row.closedBy ? String(row.closedBy) : null,
+    reopenedAt: row.reopenedAt ? String(row.reopenedAt) : null,
+    reopenedBy: row.reopenedBy ? String(row.reopenedBy) : null,
+    reopenReason: row.reopenReason ? String(row.reopenReason) : null,
+  };
+}
+
 function createEmptyDatabase() {
-  return { version: 2, users: [], punches: [], updatedAt: nowIso() };
+  return { version: 3, users: [], punches: [], schedules: [], closings: [], snapshots: [], leaves: [], updatedAt: nowIso() };
 }
 
 function persistDatabase() {
@@ -2692,7 +3294,7 @@ function printReport() {
     <tr>
       <td>${formatDate(day.date)}${day.toleranceApplied ? " §" : ""}</td>
       <td>${day.weekDay}</td>
-      <td>${day.holidayName || (day.isWorkDay ? "Trabalho" : "Folga")}</td>
+      <td>${escapeHtml(dayTypeLabel(day, "Trabalho"))}</td>
       <td>${escapeHtml(day.company || "-")}</td>
       <td>${day.times.clock_in || "-"}</td>
       <td>${day.times.lunch_out || "-"}</td>
@@ -2753,6 +3355,7 @@ function printReport() {
     <span><strong>Jornada:</strong> ${journeyLabel}${report.employee.workSchedule ? ` (${escapeHtml(report.employee.workSchedule)})` : ""}</span>
     <span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span>
     <span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span>
+    <span><strong>Situação:</strong> ${escapeHtml(report.closureNote || "Período aberto")}</span>
   </div>
 
   <table>
@@ -2827,7 +3430,7 @@ function printCompanyReport() {
     <tr>
       <td>${formatDate(day.date)}</td>
       <td>${day.weekDay}</td>
-      <td>${day.holidayName || (day.isWorkDay ? "Dia de trabalho" : "Folga")}</td>
+      <td>${escapeHtml(dayTypeLabel(day))}</td>
       <td>${escapeHtml(report.companyFilter)}</td>
       <td>${formatCompanySegments(day.companySegments)}</td>
       <td>${formatMinutesClock(day.companyWorkedMinutes)}</td>
@@ -2839,7 +3442,7 @@ function printCompanyReport() {
 *{box-sizing:border-box}body{font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#111;margin:24px}h1{font-size:16px;margin:0 0 3px;color:#14234b}h2{font-size:11px;margin:0;font-weight:normal;color:#444}.doc-head{display:flex;align-items:center;gap:18px;padding-bottom:12px;margin-bottom:14px;border-bottom:2px solid #14234b}.doc-logo{height:46px;width:auto}.header{display:grid;grid-template-columns:1fr 1fr;gap:5px 24px;margin-bottom:14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:5px;text-align:center}th,tfoot td{background:#eee;font-weight:bold}.signatures{display:grid;grid-template-columns:1fr 1fr;gap:48px;margin-top:48px}.signatures div{border-top:1px solid #111;text-align:center;padding-top:4px}@media print{body{margin:8mm}}
 </style></head><body>
 <header class="doc-head"><img src="${brandLogoUrl()}" alt="Inova Soluções" class="doc-logo"><div><h1>Relatório de Horas por Empresa</h1><h2>Tempo efetivamente trabalhado na empresa selecionada</h2></div></header>
-<div class="header"><span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span><span><strong>Setor:</strong> ${escapeHtml(report.employee.department || "Não informado")}</span><span><strong>Empresa:</strong> ${escapeHtml(report.companyFilter)}</span><span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span><span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span></div>
+<div class="header"><span><strong>Colaborador:</strong> ${escapeHtml(report.employee.name)}</span><span><strong>Setor:</strong> ${escapeHtml(report.employee.department || "Não informado")}</span><span><strong>Empresa:</strong> ${escapeHtml(report.companyFilter)}</span><span><strong>Período:</strong> ${formatDate(report.startDate)} a ${formatDate(report.endDate)}</span><span><strong>Emissão:</strong> ${new Date().toLocaleString("pt-BR")}</span><span><strong>Situação:</strong> ${escapeHtml(report.closureNote || "Período aberto")}</span></div>
 <table><thead><tr><th>Data</th><th>Dia</th><th>Tipo</th><th>Empresa</th><th>Períodos trabalhados</th><th>Horas</th></tr></thead><tbody>${rows || '<tr><td colspan="6">Nenhuma hora encontrada.</td></tr>'}</tbody><tfoot><tr><td colspan="5">TOTAL NA EMPRESA</td><td>${formatMinutesClock(report.totalCompanyWorkedMinutes)}</td></tr></tfoot></table>
 <div class="signatures"><div>Assinatura do Colaborador</div><div>Assinatura do Empregador / Responsável</div></div>
 <script>window.addEventListener("load",()=>window.print());<\/script></body></html>`;

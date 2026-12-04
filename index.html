@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700&family=Source+Sans+3:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="styles.css?v=8.1">
+  <link rel="stylesheet" href="styles.css?v=8.2">
 </head>
 <body>
 
@@ -211,18 +211,33 @@
               <fieldset class="input-group week-hours">
                 <legend>Horas previstas por dia da semana</legend>
                 <div class="week-hours-grid">
-                  <label><span>Dom</span><input type="number" name="expectedHours0" step="0.5" value="0" min="0" required></label>
-                  <label><span>Seg</span><input type="number" name="expectedHours1" step="0.5" value="8" min="0" required></label>
-                  <label><span>Ter</span><input type="number" name="expectedHours2" step="0.5" value="8" min="0" required></label>
-                  <label><span>Qua</span><input type="number" name="expectedHours3" step="0.5" value="8" min="0" required></label>
-                  <label><span>Qui</span><input type="number" name="expectedHours4" step="0.5" value="8" min="0" required></label>
-                  <label><span>Sex</span><input type="number" name="expectedHours5" step="0.5" value="8" min="0" required></label>
-                  <label><span>Sáb</span><input type="number" name="expectedHours6" step="0.5" value="0" min="0" required></label>
+                  <label><span>Dom</span><input type="number" name="expectedHours0" step="any" value="0" min="0" max="24" required></label>
+                  <label><span>Seg</span><input type="number" name="expectedHours1" step="any" value="8" min="0" max="24" required></label>
+                  <label><span>Ter</span><input type="number" name="expectedHours2" step="any" value="8" min="0" max="24" required></label>
+                  <label><span>Qua</span><input type="number" name="expectedHours3" step="any" value="8" min="0" max="24" required></label>
+                  <label><span>Qui</span><input type="number" name="expectedHours4" step="any" value="8" min="0" max="24" required></label>
+                  <label><span>Sex</span><input type="number" name="expectedHours5" step="any" value="8" min="0" max="24" required></label>
+                  <label><span>Sáb</span><input type="number" name="expectedHours6" step="any" value="0" min="0" max="24" required></label>
                 </div>
+                <small>Em horas decimais: 8,5 = 8h30; 8,4 = 8h24.</small>
               </fieldset>
               <div class="input-group">
                 <label for="employeeWorkSchedule">Descrição da carga horária (aparece no painel)</label>
                 <textarea id="employeeWorkSchedule" name="workSchedule" rows="2" placeholder="Ex.: Seg a qui das 7:00 às 17:00"></textarea>
+              </div>
+              <div id="scheduleVigencyRow" class="hidden">
+                <div class="form-row">
+                  <div class="input-group">
+                    <label for="employeeValidFrom">Nova jornada vale a partir de</label>
+                    <input type="date" id="employeeValidFrom" name="validFrom">
+                  </div>
+                  <div class="input-group">
+                    <label for="employeeScheduleReason">Motivo da mudança de jornada</label>
+                    <input type="text" id="employeeScheduleReason" name="scheduleReason" maxlength="200" placeholder="Ex.: Escala 5x2 (EC 141/2026)">
+                  </div>
+                </div>
+                <small>Mudar as horas ou a descrição cria uma nova versão da jornada a partir dessa data. Os dias anteriores continuam apurados com a jornada antiga.</small>
+                <div id="scheduleHistory" class="hint-box top-gap hidden"></div>
               </div>
               <div class="form-row">
                 <div class="input-group">
@@ -245,6 +260,37 @@
             <div id="employeeList"></div>
           </div>
         </div>
+
+        <section class="leave-panel top-gap" aria-labelledby="leaveTitle">
+          <h3 id="leaveTitle">Férias coletivas</h3>
+          <p class="section-note">Valem para toda a equipe. Os dias do período ficam sem carga prevista e não geram déficit; horas trabalhadas nesses dias entram como extra.</p>
+          <div class="content-grid form-and-list">
+            <div class="grid-col">
+              <form id="leaveForm" class="card-form">
+                <div class="form-row">
+                  <div class="input-group">
+                    <label for="leaveStart">Primeiro dia de férias</label>
+                    <input type="date" id="leaveStart" name="startDate" required>
+                  </div>
+                  <div class="input-group">
+                    <label for="leaveEnd">Último dia de férias</label>
+                    <input type="date" id="leaveEnd" name="endDate" required>
+                  </div>
+                </div>
+                <div class="input-group">
+                  <label for="leaveDescription">Descrição (opcional)</label>
+                  <input type="text" id="leaveDescription" name="description" maxlength="120" placeholder="Ex.: Recesso de fim de ano">
+                </div>
+                <div class="toolbar">
+                  <button type="submit" class="primary-btn">Lançar férias coletivas</button>
+                </div>
+              </form>
+            </div>
+            <div class="grid-col">
+              <div id="leaveList"></div>
+            </div>
+          </div>
+        </section>
       </div>
 
       <div id="adjustmentsSection" class="section-block hidden admin-only">
@@ -363,6 +409,12 @@
         </form>
         <div id="reportSummary" class="top-gap"></div>
         <div id="reportTable" class="top-gap"></div>
+
+        <section class="closing-panel top-gap" aria-labelledby="closingTitle">
+          <h3 id="closingTitle">Fechamento de períodos</h3>
+          <p class="section-note">Mês fechado não aceita batidas, reversões nem mudança de jornada, e o espelho fica congelado. O fechamento é automático no dia 2 de cada mês para o mês anterior; use os botões para fechar antes ou reabrir com motivo registrado.</p>
+          <div id="closingList"></div>
+        </section>
       </div>
 
       <div id="profileSection" class="section-block hidden">
@@ -417,6 +469,6 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="app.js?v=8.1"></script>
+  <script src="app.js?v=8.2"></script>
 </body>
 </html>

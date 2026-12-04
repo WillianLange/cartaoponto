@@ -1,9 +1,9 @@
-const CACHE_NAME = "inova-ponto-pwa-v8.1"; // Mudança de versão obriga a baixar o código novo
+const CACHE_NAME = "inova-ponto-pwa-v8.2"; // Mudança de versão obriga a baixar o código novo
 const APP_ASSETS = [
   "./",
   "./index.html",
-  "./styles.css?v=8.1",
-  "./app.js?v=8.1",
+  "./styles.css?v=8.2",
+  "./app.js?v=8.2",
   "./manifest.webmanifest",
   "./brand/inova-logo.svg",
   "./brand/inova-simbolo.svg",

@@ -15,6 +15,7 @@ const source = fs.readFileSync(appPath, "utf8")
   pendingCount, renderPunchTable, summarizeDay, authState, loadOutbox, signIn, refreshSession,
   getAccessToken, mustChangePassword, loginToEmail, purgeLegacyStorage, adoptLegacyOutbox, persistRevert,
   mergePendingInto, normalizeDatabase, normalizeUser, persistPunches, reportCsvText, companyReportCsvText, escapeCsvCell,
+  scheduleFor, buildPeriodSnapshot, isDateClosed, ensureClosingSnapshots, describeCurrentSchedule, employeesForPeriod, dayTypeLabel,
 };
 `);
 
@@ -307,6 +308,96 @@ async function run() {
   employee.companies.pop();
   state.report = null;
 
+  // ===== v8.2: jornada com vigência =====
+  const willian = { ...employee, id: "wl", name: "Willian", companies: ["Empresa A"], expectedHoursWeekly: [0, 9, 9, 9, 9, 8, 0] };
+  const sched = (id, validFrom, hours, createdAt = "2026-12-04T10:00:00.000Z") => ({ id, employeeId: "wl", validFrom, expectedHoursWeekly: hours, workSchedule: "", reason: "", createdAt, createdBy: "admin-1" });
+  const wlDay = (date, close) => regularDay(date, "Empresa A", close).map((p) => ({ ...p, id: `wl-${p.id}`, employeeId: "wl" }));
+  state.db = { version: 3, users: [admin, employee, willian], punches: [], schedules: [], closings: [], snapshots: [] };
+  state.db.punches = [...wlDay("2026-11-30", "18:00"), ...wlDay("2026-12-01", "18:00")];
+  assert.equal(buildReport(willian, "2026-11-30", "2026-11-30").expectedMinutes, 540, "sem histórico usa a carga do cadastro");
+  state.db.schedules = [
+    sched("s0", "2000-01-01", [0, 9, 9, 9, 9, 8, 0], "2026-12-01T00:00:00.000Z"),
+    sched("s1", "2026-12-01", [0, 8.5, 8.5, 8.5, 8.5, 8, 0]),
+  ];
+  report = buildReport(willian, "2026-11-30", "2026-12-04");
+  assert.equal(report.days[0].expectedMinutes, 540, "30/11 segue a jornada antiga (9h)");
+  assert.equal(report.days[1].expectedMinutes, 510, "01/12 usa a nova jornada (8h30)");
+  assert.equal(report.days[4].expectedMinutes, 480, "sexta com 8h");
+  assert.equal(report.expectedMinutes, 540 + 510 * 3 + 480, "relatório que cruza vigências usa a jornada de cada dia");
+  assert.equal(report.days[0].overtimeMinutes, 0, "9h trabalhadas em novembro: sem extra");
+  assert.equal(report.days[1].overtimeMinutes, 30, "9h trabalhadas em dezembro: 30 min de extra");
+  state.db.schedules.push(sched("s2", "2026-12-01", [0, 8.4, 8.4, 8.4, 8.4, 8.4, 0], "2026-12-04T11:00:00.000Z"));
+  assert.equal(app.scheduleFor(willian, "2026-12-02").id, "s2", "na mesma data, a versão mais recente prevalece");
+  assert.equal(buildReport(willian, "2026-12-02", "2026-12-02").expectedMinutes, 504, "8,4h = 8h24 sem erro de arredondamento");
+  state.db.schedules.pop();
+  state.db.schedules.push(sched("s3", "2027-12-16", [0, 8, 8, 8, 8, 8, 0]));
+  assert.match(app.describeCurrentSchedule(willian), /Nova jornada a partir de 16\/12\/2027/, "mudança futura agendada aparece no cadastro");
+  state.db.schedules.pop();
+
+  // ===== v8.2: férias coletivas =====
+  state.db.leaves = [{ id: "lv1", startDate: "2026-12-19", endDate: "2027-01-04", description: "Recesso", createdAt: "x", revokedAt: null }];
+  state.db.punches.push(...wlDay("2026-12-21", "17:00"));
+  report = buildReport(willian, "2026-12-18", "2026-12-25");
+  assert.equal(report.days[0].expectedMinutes, 480, "18/12 (sexta) segue a jornada");
+  assert.equal(report.days[0].leaveName, "", "18/12 fora das férias");
+  assert.equal(report.days[3].expectedMinutes, 0, "21/12 sem carga prevista nas férias");
+  assert.equal(report.days[3].isWorkDay, false);
+  assert.equal(report.days[3].leaveName, "Férias coletivas (Recesso)");
+  assert.equal(report.days[3].overtimeWeekdayMinutes, 480, "trabalho durante as férias entra como extra");
+  assert.equal(report.days[4].missingMinutes, 0, "férias não geram déficit");
+  assert.equal(app.dayTypeLabel(report.days[4]), "Férias coletivas (Recesso)");
+  assert.equal(app.dayTypeLabel(report.days[7]), "Natal", "feriado prevalece no rótulo");
+  assert.equal(report.expectedMinutes, 480, "semana com férias: só 18/12 previsto");
+  state.db.leaves[0].revokedAt = "2026-12-05T10:00:00.000Z";
+  assert.equal(buildReport(willian, "2026-12-22", "2026-12-22").expectedMinutes, 510, "férias revogadas: dia volta a ter carga");
+  state.db.leaves = [];
+  state.db.punches = state.db.punches.filter((p) => !p.id.startsWith("wl-2026-12-21"));
+
+  // ===== v8.2: fechamento de período =====
+  state.db.closings = [{ id: "c-nov", period: "2026-11-01", mode: "manual", closedAt: "2026-12-04T12:00:00.000Z", closedBy: "admin-1", reopenedAt: null }];
+  assert.equal(app.isDateClosed("2026-11-30"), true);
+  assert.equal(app.isDateClosed("2026-12-01"), false);
+  const novLive = buildReport(willian, "2026-11-01", "2026-11-30");
+  assert.ok(novLive.closureNote.includes("11/2026") && novLive.closureNote.includes("Administrador"), "relatório informa o fechamento");
+  assert.deepEqual(Array.from(app.employeesForPeriod("2026-11-01").map((u) => u.id)).sort(), ["employee-1", "wl"], "retrato cobre colaboradores ativos");
+  state.db.snapshots = [{ closingId: "c-nov", employeeId: "wl", report: JSON.parse(JSON.stringify(app.buildPeriodSnapshot(willian, "2026-11-01"))) }];
+  // Depois do fechamento, registros e jornada mudam (ex.: dado antigo em cache): o espelho não muda.
+  state.db.punches.push(punch("wl-tarde", "extra_in", "Empresa A", "2026-11-30T19:00:00-03:00", { employeeId: "wl", pairId: "px", source: "admin" }),
+    punch("wl-tarde2", "extra_out", "Empresa A", "2026-11-30T21:00:00-03:00", { employeeId: "wl", pairId: "px", source: "admin" }));
+  state.db.schedules.push(sched("s-retro", "2026-11-01", [0, 6, 6, 6, 6, 6, 0]));
+  const novFrozen = buildReport(willian, "2026-11-01", "2026-11-30");
+  assert.equal(novFrozen.totalWorkedMinutes, novLive.totalWorkedMinutes, "trabalhado do mês fechado congelado");
+  assert.equal(novFrozen.expectedMinutes, novLive.expectedMinutes, "previsto do mês fechado congelado");
+  assert.equal(novFrozen.netBalanceMinutes, novLive.netBalanceMinutes, "saldo do mês fechado congelado");
+  assert.ok(novFrozen.days.every((day) => day.frozen), "dias vêm do retrato");
+  const crossing = buildReport(willian, "2026-11-30", "2026-12-01");
+  assert.equal(crossing.days[0].frozen, true, "novembro do retrato");
+  assert.equal(crossing.days[1].frozen, undefined, "dezembro calculado ao vivo");
+  state.db.schedules.pop();
+  state.db.punches = state.db.punches.filter((p) => p.pairId !== "px");
+
+  state.report = buildReport(willian, "2026-11-01", "2026-11-30");
+  assert.ok(app.reportCsvText().includes("Situação do período;11/2026: Fechado em"), "CSV registra o fechamento");
+  state.report = null;
+
+  await assert.rejects(app.addPunch({ employeeId: "wl", punchType: "clock_in", company: "Empresa A", timestamp: new Date("2026-11-27T08:00:00-03:00").toISOString(), source: "admin" }), /11\/2026 está fechado/);
+  await assert.rejects(app.revertPunch("wl-2026-11-30-1", "Teste", admin.id), /está fechado/);
+  await assert.rejects(app.addExtraPeriod({ employeeId: "wl", date: "2026-11-30", startTime: "19:00", endTime: "20:00", company: "Empresa A", notes: "x" }), /está fechado/);
+
+  // Fechamento automático sem retrato: o admin completa ao entrar.
+  state.db.closings.push({ id: "c-out", period: "2026-10-01", mode: "auto", closedAt: "2026-11-02T06:00:00.000Z", closedBy: null, reopenedAt: null });
+  setFetch((url, init) => okResponse({ closingId: "c-out", snapshots: JSON.parse(init.body).p_snapshots.length }));
+  assert.equal(await app.ensureClosingSnapshots(), 3, "retratos pendentes gravados (out: 2, nov: 1 faltante)");
+  const rpcCalls = fetchCalls.filter((call) => call.url.includes("/rpc/save_period_snapshots"));
+  assert.equal(rpcCalls.length, 2);
+  assert.ok(rpcCalls.every((call) => call.body.p_snapshots.every((s) => s.report.version === 1 && s.report.days.length >= 30)), "retrato com todos os dias do mês");
+  assert.equal(await app.ensureClosingSnapshots(), 0, "nada a refazer");
+  assert.ok(buildReport(willian, "2026-10-01", "2026-10-31").closureNote.includes("automaticamente"));
+  state.db.closings[0].reopenedAt = "2026-12-04T13:00:00.000Z";
+  assert.equal(app.isDateClosed("2026-11-30"), false, "mês reaberto volta a aceitar ajustes");
+  assert.equal(buildReport(willian, "2026-11-30", "2026-11-30").days[0].frozen, undefined, "mês reaberto é recalculado");
+  state.db = { version: 3, users: [admin, employee], punches: [], schedules: [], closings: [], snapshots: [] };
+
   // ===== Fase 2: autenticação =====
   assert.equal(app.loginToEmail("  WLange "), "wlange@ponto.inovasolucoes.app", "login vira e-mail técnico");
   setFetch((url, init) => {
@@ -405,7 +496,7 @@ async function run() {
   assert.ok(!storage.has("inova-ponto-outbox-v1"), "fila antiga removida após adoção");
   clearTimeout(app.outbox.retryTimer);
 
-  console.log("Testes concluídos com sucesso: regressão, horas extras, reversão auditável, XSS, paginação, retry, outbox, autenticação e fila por usuário.");
+  console.log("Testes concluídos com sucesso: regressão, horas extras, reversão auditável, XSS, paginação, retry, outbox, autenticação, fila por usuário, jornada com vigência e fechamento.");
 }
 
 run().catch((error) => {

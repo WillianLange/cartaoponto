@@ -40,6 +40,10 @@ for day in (24, 25, 26):
 today = datetime.date(2026, 11, 27)
 add("maria", today, "clock_in", "07:58", "Têxtil Cristina"); add("maria", today, "lunch_out", "12:02", "Têxtil Cristina")
 
+schedules = [{"id": f"s-{pid}", "employeeId": pid, "validFrom": "2000-01-01", "expectedHoursWeekly": [0,8,8,8,8,8,0],
+              "workSchedule": "", "reason": "Jornada inicial", "createdAt": "2026-11-01T00:00:00Z", "createdBy": None} for pid in profiles]
+closings, snapshots, leaves = [], [], []
+
 log = []
 offline = {"on": False}
 
@@ -101,6 +105,41 @@ def fake(route, request):
         aid = caller(request); me = profile_of(aid)
         if not me: return js(401, {"message": "JWT expired"})
         is_admin = me["role"] == "admin"
+        if table == "close_period":
+            if not is_admin: return js(403, {"message": "Somente o administrador fecha períodos."})
+            if any(c["period"] == body["p_period"] and not c["reopenedAt"] for c in closings): return js(409, {"message": "Este mês já está fechado."})
+            c = {"id": str(uuid.uuid4()), "period": body["p_period"], "mode": "manual", "closedAt": "2026-11-27T17:10:00Z", "closedBy": me["id"], "reopenedAt": None, "reopenedBy": None, "reopenReason": None}
+            closings.append(c)
+            for snap in body["p_snapshots"]: snapshots.append({"closingId": c["id"], "employeeId": snap["employeeId"], "report": snap["report"], "createdAt": "x"})
+            return js(200, {**c, "snapshots": len(body["p_snapshots"])})
+        if table == "reopen_period":
+            c = next((c for c in closings if c["period"] == body["p_period"] and not c["reopenedAt"]), None)
+            if not is_admin or not c: return js(400, {"message": "Este mês não está fechado."})
+            c.update(reopenedAt="2026-11-27T17:12:00Z", reopenedBy=me["id"], reopenReason=body["p_reason"])
+            return js(200, c)
+        if table == "save_period_snapshots":
+            return js(200, {"snapshots": 0})
+        if table == "collective_leaves":
+            if request.method == "POST":
+                if not is_admin: return js(403, {"message": "new row violates row-level security policy"})
+                rows = [{**rec, "id": str(uuid.uuid4()), "createdAt": "2026-11-27T17:14:00Z", "createdBy": me["id"], "revokedAt": None, "revokedBy": None, "revokeReason": None} for rec in body]
+                leaves.extend(rows); return js(201, rows)
+            if request.method == "PATCH":
+                lid = q["id"][0][3:]; row = next((l for l in leaves if l["id"] == lid and not l["revokedAt"]), None)
+                if not is_admin or not row: return js(200, [])
+                row.update(revokedAt="2026-11-27T17:15:00Z", revokedBy=me["id"], revokeReason=body["revokeReason"])
+                return js(200, [row])
+            return js(200, leaves)
+        if table in ("work_schedules", "period_closings", "period_snapshots"):
+            if table == "work_schedules" and request.method == "POST":
+                if not is_admin: return js(403, {"message": "new row violates row-level security policy"})
+                rows = [{**rec, "id": str(uuid.uuid4()), "createdAt": "2026-11-27T17:08:00Z", "createdBy": me["id"]} for rec in body]
+                schedules.extend(rows)
+                return js(201, rows)
+            source = {"work_schedules": schedules, "period_closings": closings, "period_snapshots": snapshots}[table]
+            rows = [r for r in source if is_admin or r.get("employeeId", me["id"]) == me["id"]]
+            off = int(q.get("offset", ["0"])[0]); lim = int(q.get("limit", ["100000"])[0])
+            return js(200, rows[off:off + lim])
         if table == "users":
             rows = [p for p in profiles.values() if is_admin or p["authId"] == aid]
         else:
@@ -237,7 +276,64 @@ with sync_playwright() as p:
     check("rede volta: fila esvazia", "pendente" not in pg.text_content("#storageBadge"), pg.text_content("#storageBadge"))
     check("batida offline chegou ao banco", any(r["employeeId"] == "carlos" and r["timestamp"].startswith("2026-11-27T11:00") for r in punches.values()))
 
-    # 3) Celular: tela de entrada.
+    # 3) v8.2: jornada com vigência e fechamento de período.
+    pg.click("[data-section=employeesSection]"); pg.click("[data-edit-id=maria]"); pg.wait_for_timeout(200)
+    check("edição mostra a vigência da jornada", visible(pg, "#scheduleVigencyRow") and pg.input_value("#employeeValidFrom") == "2026-11-01", pg.input_value("#employeeValidFrom"))
+    check("edição mostra o histórico de jornada", "Jornada inicial" in pg.text_content("#scheduleHistory"))
+    before = len(schedules)
+    pg.fill("#employeeName", "Maria Souza Lima"); pg.click("#employeeForm button[type=submit]"); pg.wait_for_timeout(700)
+    check("editar só o nome não cria versão de jornada", len(schedules) == before and "Colaborador atualizado." in toast(pg), (len(schedules), toast(pg)))
+    pg.click("[data-edit-id=maria]"); pg.wait_for_timeout(200)
+    for i in (1, 2, 3, 4): pg.fill(f"[name=expectedHours{i}]", "8.5")
+    pg.fill("#employeeValidFrom", "2026-12-01"); pg.fill("#employeeScheduleReason", "Escala 5x2 (EC 141/2026)")
+    pg.click("#employeeForm button[type=submit]"); pg.wait_for_timeout(900)
+    new_sched = schedules[-1]
+    check("nova jornada gravada com vigência", new_sched["employeeId"] == "maria" and new_sched["validFrom"] == "2026-12-01" and new_sched["expectedHoursWeekly"] == [0,8.5,8.5,8.5,8.5,8,0], new_sched)
+    upd = [e for e in log if e[1].startswith("/functions/v1/admin-users")][-1][3]
+    check("cadastro não sobrescreve a jornada antiga", "expectedHoursWeekly" not in upd and "workSchedule" not in upd, upd)
+    check("aviso de vigência ao salvar", "a partir de 01/12/2026" in toast(pg), toast(pg))
+    pg.click("[data-edit-id=maria]"); pg.wait_for_timeout(200)
+    check("histórico mostra a jornada agendada", "agendada" in pg.text_content("#scheduleHistory") and "42:00 semanais" in pg.text_content("#scheduleHistory"), pg.text_content("#scheduleHistory"))
+    pg.screenshot(path=f"{OUT}/v82-1-jornada.png", full_page=True)
+    pg.click("#cancelEditButton")
+
+    pg.click("[data-section=reportsSection]"); pg.wait_for_timeout(200)
+    check("painel de fechamento lista outubro aberto", "outubro de 2026" in pg.text_content("#closingList") and "Aberto" in pg.text_content("#closingList"))
+    pg.click("[data-close-period='2026-10-01']"); pg.wait_for_timeout(1500)
+    rpc = [e for e in log if e[1].startswith("/rest/v1/rpc/close_period")]
+    check("fechamento envia retrato de cada colaborador", rpc and rpc[-1][3]["p_period"] == "2026-10-01" and len(rpc[-1][3]["p_snapshots"]) == 3, rpc and len(rpc[-1][3]["p_snapshots"]))
+    check("mês aparece como fechado", "Fechado em" in pg.text_content("#closingList"), pg.text_content("#closingList"))
+    pg.select_option("#reportEmployee", "carlos"); pg.fill("#reportStartDate", "2026-10-01"); pg.fill("#reportEndDate", "2026-10-31")
+    pg.click("#reportForm button[type=submit]"); pg.wait_for_timeout(300)
+    check("relatório de mês fechado exibe o selo", "Período fechado" in pg.text_content("#reportSummary"))
+    pg.screenshot(path=f"{OUT}/v82-2-fechamento.png", full_page=True)
+    pg.click("[data-section=adjustmentsSection]")
+    pg.select_option("#manualEmployee", "carlos"); pg.fill("#manualDate", "2026-10-15"); pg.fill("#manualTime", "08:00")
+    pg.select_option("#manualPunchType", "clock_in"); pg.select_option("#manualPunchCompany", "HG Têxtil")
+    pg.click("#manualPunchForm button[type=submit]"); pg.wait_for_timeout(400)
+    check("batida em mês fechado bloqueada com mensagem clara", "10/2026 está fechado" in toast(pg), toast(pg))
+    pg.click("[data-section=reportsSection]"); pg.click("[data-reopen-period='2026-10-01']"); pg.wait_for_timeout(1200)
+    check("reabertura com motivo", closings[-1]["reopenReason"] == "Batida duplicada" and "Reaberto em" in pg.text_content("#closingList"), pg.text_content("#closingList"))
+
+    # Férias coletivas
+    pg.click("[data-section=employeesSection]")
+    pg.fill("#leaveStart", "2026-12-19"); pg.fill("#leaveEnd", "2027-01-04"); pg.fill("#leaveDescription", "Recesso de fim de ano")
+    pg.click("#leaveForm button[type=submit]"); pg.wait_for_timeout(700)
+    check("férias coletivas gravadas", leaves and leaves[-1]["startDate"] == "2026-12-19" and leaves[-1]["endDate"] == "2027-01-04", leaves)
+    check("aviso com dias úteis afetados", "dia(s) útil(eis) sem carga prevista" in toast(pg), toast(pg))
+    check("lista mostra o período ativo", "19/12/2026 a 04/01/2027" in pg.text_content("#leaveList") and "Ativo" in pg.text_content("#leaveList"))
+    pg.fill("#leaveStart", "2026-12-24"); pg.fill("#leaveEnd", "2026-12-26"); pg.click("#leaveForm button[type=submit]"); pg.wait_for_timeout(300)
+    check("sobreposição bloqueada antes da rede", "Já existe férias" in toast(pg) and len(leaves) == 1, toast(pg))
+    pg.screenshot(path=f"{OUT}/v82-3-ferias.png", full_page=True)
+    pg.click("[data-section=reportsSection]")
+    pg.select_option("#reportEmployee", "maria"); pg.fill("#reportStartDate", "2026-12-18"); pg.fill("#reportEndDate", "2026-12-23")
+    pg.click("#reportForm button[type=submit]"); pg.wait_for_timeout(300)
+    table_text = pg.text_content("#reportTable")
+    check("relatório marca os dias de férias coletivas", "Férias coletivas (Recesso de fim de ano)" in table_text, table_text[:300])
+    pg.click("[data-section=employeesSection]"); pg.click("[data-revoke-leave]"); pg.wait_for_timeout(700)
+    check("revogação com motivo", leaves[-1]["revokeReason"] == "Batida duplicada" and "Revogado" in pg.text_content("#leaveList"))
+
+    # 4) Celular: tela de entrada.
     m = new_page(b, 390, 844); m.screenshot(path=f"{OUT}/v8-4-entrada-celular.png")
     b.close()
 srv.shutdown()
